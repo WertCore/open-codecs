@@ -261,13 +261,13 @@ mod tests {
         assert_eq!(m.tracks[0].codec_id, "V_VP9");
         assert_eq!((m.tracks[0].width, m.tracks[0].height), (64, 64));
         assert_eq!(m.tracks[1].codec_id, "A_AAC");
-        assert_eq!(m.tracks[1].codec_private, &[0x12, 0x10]);
+        assert_eq!(m.tracks[1].codec_private[..], [0x12, 0x10]);
         assert_eq!(m.tracks[1].sample_rate, 48000.0);
         assert_eq!(m.samples.len(), 4);
-        assert_eq!(m.samples[0].data, b"FRAME-A");
+        assert_eq!(m.samples[0].stored, b"FRAME-A");
         assert!(m.samples[0].keyframe);
-        assert_eq!(m.samples[1].data, b"AUDIO1");
-        assert_eq!(m.samples[2].data, b"FRAME-B");
+        assert_eq!(m.samples[1].stored, b"AUDIO1");
+        assert_eq!(m.samples[2].stored, b"FRAME-B");
         assert_eq!(m.samples[2].pts_ns, 40_000_000);
         assert!(!m.samples[2].keyframe);
         assert_eq!(m.samples[3].pts_ns, 21_000_000);

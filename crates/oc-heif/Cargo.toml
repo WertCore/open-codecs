@@ -15,6 +15,7 @@ av1 = ["dep:oc-av1"]
 oc-av1 = { path = "../oc-av1", optional = true }
 oc-hevc = { path = "../oc-hevc" }
 oc-media = { path = "../oc-media" }
+oc-inflate = { path = "../oc-inflate" }
 oc-mp4 = { path = "../oc-mp4" }
 
 [lib]

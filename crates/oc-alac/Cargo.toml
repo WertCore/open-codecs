@@ -1,0 +1,18 @@
+[package]
+name = "oc-alac"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Dependency free Apple Lossless (ALAC) decoder"
+
+[lib]
+name = "oc_alac"
+path = "src/lib.rs"
+
+[dependencies]
+oc-bitstream = { path = "../oc-bitstream" }
+
+[dev-dependencies]
+oc-caf = { path = "../oc-caf" }
+oc-fuzz = { path = "../oc-fuzz" }

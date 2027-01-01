@@ -12,19 +12,32 @@
 //! prediction, split subblocks), segmentation, in-loop filtering,
 //! and multi-partition token streams. Verified bit-exact against
 //! libvpx-vp8 oracle streams by tests/vp8.ps1.
+//!
+//! A frame is decoded in one pass over its macroblock rows, on one
+//! thread; [`DecoderState::with_threads`] has several of them work on
+//! one frame each.
 
-pub mod bitreader;
+// Indices are places in blocks and rows of samples here, often in several
+// arrays at a time.
+#![allow(clippy::needless_range_loop)]
+
 pub mod booldec;
 pub mod decode;
 pub mod error;
+mod frame;
 pub mod header;
-pub mod loopfilter;
-pub mod predict;
+mod inter;
+mod intra;
+mod loopfilter;
+mod modes;
 pub mod probs;
+mod shared;
+mod simd;
 pub mod spec_tables;
 pub mod tables;
-pub mod transform;
+mod tokens;
+mod transform;
 
-pub use decode::{Decoded, DecoderState};
+pub use decode::{DecoderState, Picture};
 pub use error::{Error, Result};
 pub use header::{parse_compressed_header, FrameHeader, FrameType, HeaderState};

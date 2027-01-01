@@ -9,3 +9,9 @@ description = "Dependency-free VP8 bitstream parser and decoder"
 [lib]
 name = "oc_vp8"
 path = "src/lib.rs"
+
+[dependencies]
+oc-threads = { path = "../oc-threads" }
+
+[dev-dependencies]
+oc-fuzz = { path = "../oc-fuzz" }

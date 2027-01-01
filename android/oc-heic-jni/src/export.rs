@@ -725,7 +725,11 @@ fn matroska_audio(src: &str, range: Range, file_len: u64) -> Result<(Selection, 
     let track = &movie.tracks()[index];
     let rate = Some(track.sample_rate as u32).filter(|rate| (8000..=192_000).contains(rate)).ok_or(EMPTY)?;
     let channels = track.channels as u16;
-    let private = track.codec_private;
+    // A copy has to have what was packed.
+    if !track.encodings.is_plain() {
+        return Err(EMPTY);
+    }
+    let private = &track.codec_private[..];
     let (sample_entry, timescale, packets) = match track.codec_id.as_str() {
         "A_AAC" => (mpeg_sound_entry(0x40, private, channels, rate), rate, Packets::aac(private, rate)),
         "A_MPEG/L3" => (mpeg_sound_entry(0x6B, &[], channels, rate), rate, Packets::Mpeg),
@@ -1131,10 +1135,11 @@ fn light_of(src: &str, movie: Option<&Movie>) -> Light {
         return Light::of_mp4(movie, &first(place.map(|(offset, size)| (offset, size as usize))));
     }
     let matroska = || {
-        let movie = oc_mkv::IndexedMovie::open_file(File::open(src).ok()?).ok()?;
+        let mut movie = oc_mkv::IndexedMovie::open_file(File::open(src).ok()?).ok()?;
         let index = movie.track_index(movie.video_track()?.number)?;
-        let place = movie.places().iter().find(|place| place.track == index);
-        Some(Light::of_matroska(&movie.tracks()[index], &first(place.map(|place| (place.offset, place.size)))))
+        let place = movie.places().iter().position(|place| place.track == index);
+        let first = place.and_then(|place| movie.read(place).ok()).unwrap_or_default();
+        Some(Light::of_matroska(&movie.tracks()[index], &first))
     };
     matroska().unwrap_or_default()
 }
@@ -1493,6 +1498,27 @@ mod tests {
         }
         let out = export_of(GOPS, "volume-0", &RenderConfig { volume: 0.0, ..Default::default() });
         assert!(oc_mp4::open(&out).unwrap().audio_track().is_none());
+        std::fs::remove_file(out).unwrap();
+    }
+
+    #[test]
+    fn the_volume_of_lossless_sound_can_change() {
+        let source = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/sound/alac.mp4");
+        let mut player = Player::open(source).unwrap();
+        let channels = player.info().audio.as_ref().unwrap().channels as usize;
+        let chunks = std::iter::from_fn(|| player.next_audio(4096).unwrap());
+        let played: Vec<f32> = chunks.flat_map(|chunk| chunk.samples).collect();
+        assert_eq!(sound::can_code(source), Some(true));
+        let mut coder = Coder::new(source, 0, 3_000_000_000, 0.5).unwrap();
+        let out = std::env::temp_dir().join(format!("oc-alac-{}.mp4", std::process::id()));
+        let mut writer = Mp4Writer::new(File::create(&out).unwrap(), vec![coder.info().unwrap()]).unwrap();
+        coder.until(i64::MAX, &mut writer).unwrap();
+        writer.finish().unwrap();
+        let (made, _, start) = all_sound(out.to_str().unwrap());
+        let size = played.len() / channels * 9 / 10 * channels;
+        let expected: Vec<f32> = played[..size].iter().map(|v| v * 0.5).collect();
+        let quality = off(&expected, &made[start as usize * channels..][..size]);
+        assert!(quality > 25.0, "{quality}");
         std::fs::remove_file(out).unwrap();
     }
 

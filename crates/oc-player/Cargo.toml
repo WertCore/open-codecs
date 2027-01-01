@@ -16,5 +16,6 @@ oc-codecs = { path = "../oc-codecs" }
 oc-mp4 = { path = "../oc-mp4" }
 oc-mkv = { path = "../oc-mkv" }
 oc-aac = { path = "../oc-aac" }
+oc-alac = { path = "../oc-alac" }
 oc-mp3 = { path = "../oc-mp3" }
 oc-wav = { path = "../oc-wav" }

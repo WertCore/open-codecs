@@ -4,6 +4,7 @@
 use std::fs::File;
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
 
+use super::encoding::{FrameDecoders, MAX_PRIVATES};
 use super::*;
 
 /// What a file is read from.
@@ -16,6 +17,7 @@ pub struct Place {
     /// Index into [`IndexedMovie::tracks`].
     pub track: usize,
     pub offset: u64,
+    /// Bytes in the file, which is not the size of a frame that was compressed.
     pub size: usize,
     pub pts_ns: i64,
     pub duration_ns: Option<u64>,
@@ -34,6 +36,9 @@ pub struct IndexedMovie {
     head: OwnedMovie,
     places: Vec<Place>,
     source: Box<dyn Source>,
+    decoders: FrameDecoders,
+    length: u64,
+    damaged: bool,
 }
 
 /// Bytes read around a place that is looked at. The blocks are all over the
@@ -41,13 +46,14 @@ pub struct IndexedMovie {
 const WINDOW: usize = 256 << 10;
 /// More than any description of tracks has.
 const LARGEST_HEADER: u64 = 64 << 20;
-const ID_VOID: u32 = 0xEC;
+pub(super) const ID_VOID: u32 = 0xEC;
+const ID_CRC: u32 = 0xBF;
 const ID_TAGS: u32 = 0x1254_C367;
 const ID_CHAPTERS: u32 = 0x1043_A770;
 const ID_ATTACHMENTS: u32 = 0x1941_A469;
 
-/// An element: where it starts, where its content starts and ends, and whether
-/// its size is known.
+/// An element: where it starts, where its content starts and ends, whether its
+/// size is known, and whether it goes on after its parent or the file.
 #[derive(Clone, Copy)]
 struct Span {
     id: u32,
@@ -55,11 +61,13 @@ struct Span {
     start: u64,
     end: u64,
     known: bool,
+    cut: bool,
 }
 
-/// The most samples of a file that is not in memory: a day of video and sound, in
-/// 600 MB.
-const MAX_PLACES: usize = 8_000_000;
+/// The most samples of a file that is not in memory. Dolby TrueHD has 1200 in a
+/// second, so this is four hours of that with everything else of a film, in
+/// 1.5 GB.
+const MAX_PLACES: usize = 20_000_000;
 
 /// [`max_samples`], with an end for files of any size.
 fn most(length: u64) -> usize {
@@ -71,48 +79,98 @@ struct Reader {
     length: u64,
     window: Vec<u8>,
     at: u64,
+    /// Bytes that may still be read. Every part of a file is looked at once or
+    /// twice, and what is damaged a few times more. Past that it is not worth
+    /// it: the rest is left out.
+    budget: u64,
+    /// Something could not be read, or was left out.
+    damaged: bool,
 }
 
+/// What it takes to read the header of an element.
+const HEADER: usize = 12;
+
 impl Reader {
+    fn new(source: Box<dyn Source>, length: u64) -> Reader {
+        let budget = length.saturating_mul(4).saturating_add(4 * WINDOW as u64);
+        Reader { source, length, window: Vec::new(), at: 0, budget, damaged: false }
+    }
+
+    /// Appends up to `count` bytes from `pos` to `out`.
+    fn fetch(&mut self, pos: u64, count: u64, out: &mut Vec<u8>) -> io::Result<()> {
+        if count > self.budget {
+            self.damaged = true;
+            return Ok(());
+        }
+        self.source.seek(SeekFrom::Start(pos))?;
+        let read = self.source.by_ref().take(count).read_to_end(out)?;
+        self.budget -= read as u64;
+        Ok(())
+    }
+
+    /// The bytes that are in the window from `pos` on.
+    fn buffered(&self, pos: u64) -> &[u8] {
+        let skip = pos.checked_sub(self.at).and_then(|skip| usize::try_from(skip).ok());
+        skip.and_then(|skip| self.window.get(skip..)).unwrap_or(&[])
+    }
+
     /// Up to `count` bytes from `pos`, fewer only at the end of the file.
     fn peek(&mut self, pos: u64, count: usize) -> io::Result<&[u8]> {
         let count = count.min(self.length.saturating_sub(pos).min(usize::MAX as u64) as usize);
-        let inside = pos >= self.at && pos + count as u64 <= self.at + self.window.len() as u64;
-        if !inside {
-            let left = self.length.saturating_sub(pos).min(WINDOW as u64) as usize;
-            self.window.clear();
+        if self.buffered(pos).len() < count {
+            // Keep what is there, and read on from its end.
+            let kept = self.buffered(pos).len();
+            let mut window = std::mem::take(&mut self.window);
+            window.drain(..window.len() - kept);
+            let from = pos + kept as u64;
+            let left = self.length.saturating_sub(from).min((WINDOW.max(count) - kept) as u64);
             self.at = pos;
-            self.source.seek(SeekFrom::Start(pos))?;
-            let mut source = self.source.by_ref().take(left.max(count) as u64);
-            source.read_to_end(&mut self.window)?;
+            self.fetch(from, left, &mut window)?;
+            self.window = window;
         }
-        let start = (pos - self.at) as usize;
-        let end = (start + count).min(self.window.len());
-        Ok(self.window.get(start..end).unwrap_or(&[]))
+        let bytes = self.buffered(pos);
+        Ok(&bytes[..count.min(bytes.len())])
+    }
+
+    /// Like [`Reader::element`], but leaves the window where it is: for a look at
+    /// another place.
+    fn probe(&mut self, pos: u64, limit: u64) -> io::Result<Option<Span>> {
+        let count = self.length.saturating_sub(pos).min(HEADER as u64);
+        if self.buffered(pos).len() as u64 >= count {
+            return self.element(pos, limit);
+        }
+        let mut bytes = Vec::with_capacity(HEADER);
+        self.fetch(pos, count, &mut bytes)?;
+        Ok(header(&bytes, pos, limit))
     }
 
     /// The element at `pos`, or nothing if there is none before `limit`. One
     /// that runs past the end of the file ends there.
     fn element(&mut self, pos: u64, limit: u64) -> io::Result<Option<Span>> {
-        let bytes = self.peek(pos, 12)?;
-        let Some(id_len) = bytes.first().map(|b| b.leading_zeros() as usize + 1) else {
-            return Ok(None);
-        };
-        if pos >= limit || id_len > 4 || bytes.len() <= id_len {
-            return Ok(None);
+        Ok(header(self.peek(pos, HEADER)?, pos, limit))
+    }
+
+    /// Where there is something to play again at or after `pos`, or `limit`.
+    fn next_start(&mut self, mut pos: u64, limit: u64) -> io::Result<u64> {
+        // As many bytes of the next part as it takes to see one.
+        const HEAD: usize = 16;
+        self.damaged = true;
+        while pos < limit {
+            let left = usize::try_from(limit - pos).unwrap_or(usize::MAX);
+            if self.peek(pos, HEAD)?.is_empty() {
+                break;
+            }
+            let bytes = self.buffered(pos);
+            let bytes = &bytes[..bytes.len().min(left)];
+            if let Some(at) = (0..bytes.len()).find(|&at| starts_again(&bytes[at..])) {
+                return Ok(pos + at as u64);
+            }
+            if bytes.len() <= HEAD {
+                break;
+            }
+            pos += (bytes.len() - HEAD) as u64;
         }
-        let id = bytes[..id_len].iter().fold(0, |id, &b| id << 8 | u32::from(b));
-        let size_len = bytes[id_len].leading_zeros() as usize + 1;
-        let Ok((size, _)) = read_vint_unsigned(bytes, id_len) else {
-            return Ok(None);
-        };
-        let start = pos + (id_len + size_len) as u64;
-        if start > limit {
-            return Ok(None);
-        }
-        let known = size != (1 << (7 * size_len)) - 1;
-        let end = if known { start.saturating_add(size).min(limit) } else { limit };
-        Ok(Some(Span { id, pos, start, end, known }))
+        Ok(limit)
     }
 
     /// The bytes of a small element.
@@ -130,18 +188,70 @@ impl Reader {
     }
 }
 
+/// Reads the header of an element out of its first bytes.
+fn header(bytes: &[u8], pos: u64, limit: u64) -> Option<Span> {
+    let id_len = bytes.first()?.leading_zeros() as usize + 1;
+    if pos >= limit || id_len > 4 || bytes.len() <= id_len {
+        return None;
+    }
+    let id = bytes[..id_len].iter().fold(0, |id, &b| id << 8 | u32::from(b));
+    let size_len = bytes[id_len].leading_zeros() as usize + 1;
+    let (size, _) = read_vint_unsigned(bytes, id_len).ok()?;
+    let start = pos + (id_len + size_len) as u64;
+    if start > limit {
+        return None;
+    }
+    let known = size != (1 << (7 * size_len)) - 1;
+    let end = if known { start.saturating_add(size).min(limit) } else { limit };
+    let cut = known && end - start < size;
+    Some(Span { id, pos, start, end, known, cut })
+}
+
 fn failed(error: io::Error) -> Error {
     Error::Io(error.to_string())
 }
 
 /// Whether an element belongs to the segment, and so ends a cluster of unknown
 /// size.
-fn ends_cluster(id: u32) -> bool {
+pub(super) fn belongs_to_segment(id: u32) -> bool {
     matches!(
         id,
         ID_CLUSTER | ID_CUES | ID_INFO | ID_TRACKS | ID_SEEK_HEAD | ID_TAGS | ID_CHAPTERS
             | ID_ATTACHMENTS | ID_SEGMENT | ID_EBML
     )
+}
+
+/// Whether this can be next in a segment after a cluster or anything else.
+pub(super) fn known_in_segment(id: u32) -> bool {
+    belongs_to_segment(id) || matches!(id, ID_VOID | ID_CRC)
+}
+
+/// Whether RFC 9559, 5.1.3 has this in a cluster: time, position, sizes, blocks
+/// of all kinds, silent tracks; or anything can have it.
+pub(super) fn belongs_to_cluster(id: u32) -> bool {
+    matches!(
+        id,
+        ID_CLUSTER_TIMESTAMP | ID_SIMPLE_BLOCK | ID_BLOCK_GROUP | 0xA7 | 0xAB | 0xAF | 0x5854 | ID_VOID | ID_CRC
+    )
+}
+
+/// Whether a cluster starts here, or what is needed to play one. Any four bytes
+/// can be in a frame by chance, so look at its first child as well.
+pub(super) fn starts_again(bytes: &[u8]) -> bool {
+    let Some(&[a, b, c, d, size, ..]) = bytes.get(..5) else {
+        return false;
+    };
+    let first = bytes.get(5 + size.leading_zeros() as usize);
+    // A checksum can always be first.
+    match u32::from_be_bytes([a, b, c, d]) {
+        // The time has to be there, and RFC 9559, 5.1.3.1 wants it before the
+        // blocks; its position and the size of the one before are no blocks.
+        ID_CLUSTER => matches!(first, Some(0xBF | 0xE7 | 0xA7 | 0xAB)),
+        ID_TRACKS => matches!(first, Some(0xBF | 0xAE)),
+        // The scale, the duration, names, dates and numbers of segments.
+        ID_INFO => matches!(first, Some(0xBF | 0x2A | 0x3C | 0x3E | 0x44 | 0x4D | 0x57 | 0x73 | 0x7B)),
+        _ => false,
+    }
 }
 
 impl IndexedMovie {
@@ -155,7 +265,7 @@ impl IndexedMovie {
 
     pub fn open(mut source: Box<dyn Source>) -> Result<IndexedMovie> {
         let length = source.seek(SeekFrom::End(0)).map_err(failed)?;
-        let mut reader = Reader { source, length, window: Vec::new(), at: 0 };
+        let mut reader = Reader::new(source, length);
         if !is_mkv(reader.peek(0, 4).map_err(failed)?) {
             return Err(Error::NotMkv);
         }
@@ -165,6 +275,7 @@ impl IndexedMovie {
         let mut head = reader.load(0, ebml.end)?;
         let mut places = Vec::new();
         let mut tracks = 0;
+        let mut budget = MAX_PRIVATES;
         let mut pos = ebml.end;
         while let Some(segment) = reader.element(pos, length).map_err(failed)? {
             if segment.id == ID_VOID {
@@ -174,13 +285,17 @@ impl IndexedMovie {
             if segment.id != ID_SEGMENT {
                 break;
             }
-            tracks += index_segment(&mut reader, &segment, tracks, &mut head, &mut places)?;
+            tracks += index_segment(&mut reader, &segment, tracks, &mut head, &mut places, &mut budget)?;
             pos = segment.end;
         }
+        let head = OwnedMovie::open(head)?;
         Ok(IndexedMovie {
-            head: OwnedMovie::open(head)?,
+            decoders: FrameDecoders::new(head.tracks().len(), length),
+            length,
+            head,
             places,
             source: reader.source,
+            damaged: reader.damaged,
         })
     }
 
@@ -204,19 +319,39 @@ impl IndexedMovie {
         self.head.track_index(number)
     }
 
+    /// Whether a part of the file could not be read and is left out.
+    pub fn is_damaged(&self) -> bool {
+        self.damaged
+    }
+
+    /// See [`Movie::frame_decoder`]. Only for who reads the places without
+    /// [`IndexedMovie::read`].
+    pub fn frame_decoder(&self, track: usize) -> Result<FrameDecoder> {
+        let track = self.tracks().get(track).ok_or(Error::Truncated("track list"))?;
+        FrameDecoder::new(&track.encodings, self.length)
+    }
+
+    /// What it reads from, for someone who knows the places.
+    pub fn into_source(self) -> Box<dyn Source> {
+        self.source
+    }
+
     /// Every sample, in the order of the file.
     pub fn places(&self) -> &[Place] {
         &self.places
     }
 
-    /// Reads the sample with this index.
+    /// Reads the sample with this index, and gives the frame it was before it was
+    /// written.
     pub fn read(&mut self, index: usize) -> io::Result<Vec<u8>> {
-        let place = self.places.get(index).ok_or(io::ErrorKind::InvalidInput)?;
+        let place = *self.places.get(index).ok_or(io::ErrorKind::InvalidInput)?;
         self.source.seek(SeekFrom::Start(place.offset))?;
         // It was inside the file when that was opened.
         let mut data = vec![0; place.size];
         self.source.read_exact(&mut data)?;
-        Ok(data)
+        let track = &self.head.tracks()[place.track];
+        let frame = self.decoders.decode(track, place.track, place.offset, data);
+        frame.map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))
     }
 }
 
@@ -228,11 +363,20 @@ fn index_segment(
     base: usize,
     head: &mut Vec<u8>,
     places: &mut Vec<Place>,
+    budget: &mut Budget,
 ) -> Result<usize> {
     let mut children = Vec::new();
     let mut clusters = Vec::new();
     let mut pos = segment.start;
-    while let Some(child) = reader.element(pos, segment.end).map_err(failed)? {
+    while pos < segment.end {
+        let child = match reader.probe(pos, segment.end).map_err(failed)? {
+            Some(child) if known_in_segment(child.id) || !child.cut => child,
+            // Damage. Everything else that is of use is in the clusters.
+            _ => {
+                pos = reader.next_start(pos + 1, segment.end).map_err(failed)?;
+                continue;
+            }
+        };
         pos = child.end;
         match child.id {
             ID_INFO | ID_TRACKS => {
@@ -245,14 +389,12 @@ fn index_segment(
                 if clusters.len() == most(reader.length) {
                     return Err(Error::Truncated("cluster list, which is too long for the file"));
                 }
-                clusters.push(child);
-                if !child.known {
-                    // Its end is where the next one starts.
-                    pos = skip_children(reader, &child)?;
-                    if let Some(cluster) = clusters.last_mut() {
-                        cluster.end = pos;
-                    }
-                }
+                let (end, next) = cluster_end(reader, &child, segment.end).map_err(failed)?;
+                // What is read of it and what is next are never the same.
+                debug_assert!(child.start <= end && end <= next && child.pos < next);
+                reader.damaged |= child.cut;
+                clusters.push(Span { end, ..child });
+                pos = next;
             }
             _ => {}
         }
@@ -271,26 +413,56 @@ fn index_segment(
         tracks: Vec::new(),
         samples: Vec::new(),
         cues: Vec::new(),
+        length: head.len(),
+        private_budget: *budget,
     };
     let whole = Elem { pos: start, id: ID_SEGMENT, size: UNKNOWN_SIZE, start, end: head.len() };
     parse_segment(head, &whole, &mut described)?;
+    *budget = described.private_budget;
     for cluster in clusters {
         index_cluster(reader, &cluster, base, &described, places)?;
     }
     Ok(described.tracks.len())
 }
 
-fn skip_children(reader: &mut Reader, cluster: &Span) -> Result<u64> {
+/// Where a cluster ends, and where to read on. Its size says so unless it is
+/// unknown or something else is in that place than there can be.
+fn cluster_end(reader: &mut Reader, cluster: &Span, limit: u64) -> io::Result<(u64, u64)> {
+    let follows = |reader: &mut Reader, pos: u64| {
+        let next = reader.probe(pos, limit)?;
+        io::Result::Ok(pos == limit || next.is_some_and(|next| known_in_segment(next.id)))
+    };
+    if cluster.known && !cluster.cut && follows(reader, cluster.end)? {
+        return Ok((cluster.end, cluster.end));
+    }
     let mut pos = cluster.start;
-    while let Some(child) = reader.element(pos, cluster.end).map_err(failed)? {
-        if ends_cluster(child.id) {
+    let mut last = pos;
+    while let Some(child) = reader.element(pos, cluster.end)? {
+        if belongs_to_segment(child.id) {
+            return Ok((pos, pos));
+        }
+        // Nothing in a cluster can be of unknown size, and something unknown has
+        // to be followed by something known (RFC 8794, 6.2).
+        if child.cut || !child.known {
             break;
         }
+        if !belongs_to_cluster(child.id) {
+            let next = reader.element(child.end, cluster.end)?;
+            let known = next.is_some_and(|e| belongs_to_cluster(e.id) || belongs_to_segment(e.id));
+            if !known && child.end < cluster.end {
+                break;
+            }
+        }
+        last = pos;
         pos = child.end;
     }
-    // Without a next element, what is left cannot be understood.
-    let next = reader.element(pos, cluster.end).map_err(failed)?;
-    Ok(if next.is_some() { pos } else { cluster.end })
+    if follows(reader, pos)? {
+        return Ok((pos, pos));
+    }
+    // The size of the last one can be what is wrong, and cover what comes next.
+    // Then that is not a part of this cluster.
+    let next = reader.next_start(last + 1, limit)?;
+    Ok((pos.min(next), next))
 }
 
 fn index_cluster(
@@ -309,6 +481,7 @@ fn index_cluster(
         }
         match child.id {
             ID_CLUSTER_TIMESTAMP => units = reader.uint(&child)? as i64,
+            _ if child.cut && child.id == ID_SIMPLE_BLOCK => reader.damaged = true,
             ID_SIMPLE_BLOCK => index_block(reader, &child, units, None, 0, base, movie, places)?,
             ID_BLOCK_GROUP => {
                 let (mut block, mut duration_ns, mut padding) = (None, None, 0);
@@ -316,7 +489,7 @@ fn index_cluster(
                 while let Some(field) = reader.element(at, child.end).map_err(failed)? {
                     at = field.end;
                     match field.id {
-                        ID_BLOCK => block = Some(field),
+                        ID_BLOCK if !field.cut => block = Some(field),
                         ID_BLOCK_DURATION => {
                             let value = reader.uint(&field)?;
                             duration_ns = Some(value.saturating_mul(movie.timestamp_scale_ns));
@@ -338,6 +511,7 @@ fn index_cluster(
             _ => {}
         }
     }
+    reader.damaged |= pos < cluster.end;
     Ok(())
 }
 
@@ -442,9 +616,8 @@ mod tests {
             let clusters = elem(ID_CLUSTER, size, &content).repeat(many);
             let (places, times) = open(&file(&[clusters]));
             let places = places.unwrap();
-            // With a size, the others are in the first one, where they have no
-            // meaning.
-            assert_eq!(places.len(), if size.is_some() { 1 } else { many });
+            // Where the next one starts says more than the size.
+            assert_eq!(places.len(), many);
             assert!(times < 3.0, "{times}");
         }
         // Groups that claim more than their cluster has.
@@ -458,6 +631,71 @@ mod tests {
         segments.extend(elem(ID_SEGMENT, Some(1 << 50), &[]).repeat(many));
         let (places, times) = open(&segments);
         assert!(places.is_ok() && times < 3.0, "{times}");
+    }
+
+    /// Opens files of `n` and of `2 * n` parts, which may take no more than
+    /// twice the work, and returns how often the larger one was read.
+    fn doubled(name: &str, n: usize, make: &dyn Fn(usize) -> Vec<u8>) -> (usize, f64) {
+        let run = |n| {
+            let file = make(n);
+            let (places, times) = open(&file);
+            (places.unwrap().len(), times, times * file.len() as f64)
+        };
+        let (small, large) = (run(n), run(2 * n));
+        assert!(large.2 < 2.2 * small.2 + 1e5, "{name}: {small:?} {large:?}");
+        (large.0, large.1)
+    }
+
+    #[test]
+    fn damage_does_not_make_it_read_more_than_a_few_times() {
+        let time = whole(ID_CLUSTER_TIMESTAMP, &[1]);
+        let small = |size: Option<u64>, content: &[u8]| {
+            elem(ID_CLUSTER, size, &[&time[..], content].concat())
+        };
+        let one = block(&[7; 20]);
+        // Junk between clusters, so that it looks for the next one every time.
+        let junk = |n: usize| file(&[[&[0; 5][..], &small(Some(43), &one)].concat().repeat(n)]);
+        let (found, times) = doubled("junk", 20_000, &junk);
+        assert!(found == 40_000 && times < 3.0, "{found} {times}");
+        // Clusters that end in the block of the next one, or at some place far on.
+        for size in [50, 2000, 1_000_000, 1 << 40] {
+            let make = |n: usize| file(&[small(Some(size), &one).repeat(n)]);
+            let (found, times) = doubled("ends", 20_000, &make);
+            assert!(found == 40_000 && times < 4.5, "{size}: {found} {times}");
+        }
+        // No size at all, in a row.
+        let unknown = |n: usize| file(&[small(None, &one).repeat(n)]);
+        let (found, times) = doubled("unknown", 20_000, &unknown);
+        assert!(found == 40_000 && times < 3.0, "{found} {times}");
+        // Block groups in clusters that all end in the same place, with a byte
+        // of junk before it.
+        let nested = |n: usize| {
+            let mut tail = [&one[..], &[0]].concat();
+            for _ in 0..n {
+                let group = elem(ID_BLOCK_GROUP, Some(tail.len() as u64), &[]);
+                let cluster = elem(ID_CLUSTER, None, &[&time[..], &group].concat());
+                tail.splice(0..0, cluster);
+            }
+            file(&[tail])
+        };
+        let (_, times) = doubled("nested", 2000, &nested);
+        assert!(times < 4.5, "{times}");
+    }
+
+    #[test]
+    fn a_file_without_damage_is_read_about_once() {
+        for (size, count) in [(200, 50_000), (5_000, 2_000), (400_000, 30)] {
+            let cluster = |_| {
+                let blocks = block(&vec![9; size]).repeat(50.min(count));
+                whole(ID_CLUSTER, &[whole(ID_CLUSTER_TIMESTAMP, &[1]), blocks].concat())
+            };
+            let clusters: Vec<_> = (0..count / 50.min(count)).map(cluster).collect();
+            let source = Cursor::new(file(&clusters));
+            let movie = IndexedMovie::open(Box::new(source)).unwrap();
+            assert!(!movie.is_damaged() && movie.places.len() == count);
+            let (_, times) = open(&file(&clusters));
+            assert!(times < 1.1, "{size}: {times}");
+        }
     }
 
     #[test]

@@ -2623,8 +2623,8 @@ fn decompress_entities(raw: &[u8], cmp: &CmpConfig, limit: usize) -> Result<Vec<
     while pos < raw.len() {
         let left = limit - out.len();
         let (data, used) = match ct {
-            b"zlib" => inflate_zlib(&raw[pos..], left)?,
-            b"defl" => inflate_raw(&raw[pos..], left)?,
+            b"zlib" => oc_inflate::zlib(&raw[pos..], left).or_else(|failed| err(failed.reason))?,
+            b"defl" => oc_inflate::inflate(&raw[pos..], left).or_else(|failed| err(failed.reason))?,
             b"brot" => brotli::decompress_at_most(&raw[pos..], left)?,
             other => {
                 return err(format!(
@@ -2640,237 +2640,6 @@ fn decompress_entities(raw: &[u8], cmp: &CmpConfig, limit: usize) -> Result<Vec<
         pos += used;
     }
     Ok(out)
-}
-
-/// The message for data that expands to more than its picture can have.
-const TOO_LONG: &str = "compressed data is too long for its picture";
-
-fn inflate_zlib(data: &[u8], limit: usize) -> Result<(Vec<u8>, usize)> {
-    if data.len() < 2 {
-        return err("truncated zlib stream");
-    }
-    let (out, used) = inflate_raw(&data[2..], limit)?;
-    // 2-byte zlib header + 4-byte Adler-32 trailer.
-    Ok((out, used + 2 + 4))
-}
-
-/// RFC 1951 inflate; returns (output, input bytes consumed, without
-/// any wrapper).  Used for zlib (after the 2-byte header) and raw
-/// deflate generic-compressed entities.
-fn inflate_raw(data: &[u8], limit: usize) -> Result<(Vec<u8>, usize)> {
-    struct Bits<'a> {
-        data: &'a [u8],
-        pos: usize,
-    }
-    impl Bits<'_> {
-        fn bit(&mut self) -> Result<u32> {
-            if self.pos >= self.data.len() * 8 {
-                return err("deflate stream ends unexpectedly");
-            }
-            let b = (self.data[self.pos >> 3] >> (self.pos & 7)) & 1;
-            self.pos += 1;
-            Ok(b as u32)
-        }
-        fn bits(&mut self, n: u32) -> Result<u32> {
-            let mut v = 0u32;
-            for i in 0..n {
-                v |= self.bit()? << i;
-            }
-            Ok(v)
-        }
-        fn align_byte(&mut self) {
-            self.pos = (self.pos + 7) / 8 * 8;
-        }
-    }
-
-    struct Huffman {
-        // canonical decoding tables via (code, len) sorted lookup by
-        // walking bits MSB-first (codes are stored reversed on the wire).
-        counts: [u16; 16],
-        symbols: Vec<u16>,
-    }
-
-    impl Huffman {
-        fn new(lengths: &[u8]) -> Huffman {
-            let mut counts = [0u16; 16];
-            for &l in lengths {
-                counts[l as usize] += 1;
-            }
-            counts[0] = 0;
-            let mut offsets = [0u16; 16];
-            for i in 1..16 {
-                offsets[i] = offsets[i - 1] + counts[i - 1];
-            }
-            let mut symbols = vec![0u16; lengths.iter().filter(|&&l| l > 0).count()];
-            for (sym, &l) in lengths.iter().enumerate() {
-                if l > 0 {
-                    symbols[offsets[l as usize] as usize] = sym as u16;
-                    offsets[l as usize] += 1;
-                }
-            }
-            Huffman { counts, symbols }
-        }
-
-        fn decode(&self, br: &mut Bits<'_>) -> Result<u16> {
-            let mut code: i32 = 0;
-            let mut first: i32 = 0;
-            let mut index: i32 = 0;
-            for len in 1..16 {
-                code |= br.bit()? as i32;
-                let count = self.counts[len] as i32;
-                if code - first < count {
-                    return Ok(self.symbols[(index + (code - first)) as usize]);
-                }
-                index += count;
-                first = (first + count) << 1;
-                code <<= 1;
-            }
-            err("invalid deflate Huffman code")
-        }
-    }
-
-    const LEN_BASE: [u16; 29] = [
-        3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115,
-        131, 163, 195, 227, 258,
-    ];
-    const LEN_EXTRA: [u32; 29] = [
-        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
-    ];
-    const DIST_BASE: [u16; 30] = [
-        1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025,
-        1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
-    ];
-    const DIST_EXTRA: [u32; 30] = [
-        0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12,
-        13, 13,
-    ];
-
-    let mut br = Bits { data, pos: 0 };
-    let mut out: Vec<u8> = Vec::new();
-    loop {
-        let bfinal = br.bits(1)?;
-        let btype = br.bits(2)?;
-        match btype {
-            0 => {
-                br.align_byte();
-                let byte_pos = br.pos / 8;
-                if byte_pos + 4 > data.len() {
-                    return err("truncated deflate stored block");
-                }
-                let len = u16::from_le_bytes([data[byte_pos], data[byte_pos + 1]]) as usize;
-                if byte_pos + 4 + len > data.len() {
-                    return err("truncated deflate stored block");
-                }
-                out.extend_from_slice(&data[byte_pos + 4..byte_pos + 4 + len]);
-                br.pos = (byte_pos + 4 + len) * 8;
-            }
-            1 | 2 => {
-                let (lit, dist) = if btype == 1 {
-                    let mut lit_lengths = [0u8; 288];
-                    for (i, l) in lit_lengths.iter_mut().enumerate() {
-                        *l = match i {
-                            0..=143 => 8,
-                            144..=255 => 9,
-                            256..=279 => 7,
-                            _ => 8,
-                        };
-                    }
-                    let dist_lengths = [5u8; 32];
-                    (Huffman::new(&lit_lengths), Huffman::new(&dist_lengths))
-                } else {
-                    let hlit = br.bits(5)? as usize + 257;
-                    let hdist = br.bits(5)? as usize + 1;
-                    let hclen = br.bits(4)? as usize + 4;
-                    const ORDER: [usize; 19] = [
-                        16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
-                    ];
-                    let mut code_lengths = [0u8; 19];
-                    for i in 0..hclen {
-                        code_lengths[ORDER[i]] = br.bits(3)? as u8;
-                    }
-                    let code_huff = Huffman::new(&code_lengths);
-                    let total = hlit + hdist;
-                    let mut lengths = vec![0u8; total];
-                    let mut i = 0usize;
-                    while i < total {
-                        let sym = code_huff.decode(&mut br)?;
-                        match sym {
-                            0..=15 => {
-                                lengths[i] = sym as u8;
-                                i += 1;
-                            }
-                            16 => {
-                                if i == 0 {
-                                    return err("deflate repeat with no previous length");
-                                }
-                                let prev = lengths[i - 1];
-                                let repeat = 3 + br.bits(2)? as usize;
-                                if i + repeat > total {
-                                    return err("deflate length repeat overruns");
-                                }
-                                for _ in 0..repeat {
-                                    lengths[i] = prev;
-                                    i += 1;
-                                }
-                            }
-                            17 => {
-                                let repeat = 3 + br.bits(3)? as usize;
-                                i += repeat;
-                            }
-                            _ => {
-                                let repeat = 11 + br.bits(7)? as usize;
-                                i += repeat;
-                            }
-                        }
-                    }
-                    if i > total {
-                        return err("deflate length repeat overruns");
-                    }
-                    (
-                        Huffman::new(&lengths[..hlit]),
-                        Huffman::new(&lengths[hlit..]),
-                    )
-                };
-                loop {
-                    let sym = lit.decode(&mut br)?;
-                    if out.len() > limit {
-                        return err(TOO_LONG);
-                    }
-                    match sym {
-                        0..=255 => out.push(sym as u8),
-                        256 => break,
-                        257..=285 => {
-                            let li = (sym - 257) as usize;
-                            let length = LEN_BASE[li] as usize + br.bits(LEN_EXTRA[li])? as usize;
-                            let dsym = dist.decode(&mut br)? as usize;
-                            if dsym >= 30 {
-                                return err("deflate distance symbol out of range");
-                            }
-                            let distance =
-                                DIST_BASE[dsym] as usize + br.bits(DIST_EXTRA[dsym])? as usize;
-                            if distance > out.len() {
-                                return err("deflate distance too far back");
-                            }
-                            let start = out.len() - distance;
-                            for k in 0..length {
-                                let b = out[start + k];
-                                out.push(b);
-                            }
-                        }
-                        _ => return err("deflate literal/length symbol out of range"),
-                    }
-                }
-            }
-            _ => return err("deflate reserved block type"),
-        }
-        if bfinal == 1 {
-            break;
-        }
-    }
-    if out.len() > limit {
-        return err(TOO_LONG);
-    }
-    Ok((out, br.pos.div_ceil(8)))
 }
 
 /// Pictures of more than `max_pixels` are an error before they are decoded.
@@ -4420,17 +4189,64 @@ mod tests {
         assert!(check_unci(&cfg(1000), &[4; 1000], 100, 10).is_err());
         assert!(check_unci(&cfg(4), &[4, 5, 6, 7], 16384, 16384).is_err());
 
-        // Stored and copied bytes both count.
-        let stored = [1, 5, 0, 0xFA, 0xFF, 1, 2, 3, 4, 5];
-        assert_eq!(inflate_raw(&stored, 5).unwrap(), (vec![1, 2, 3, 4, 5], 10));
-        assert!(inflate_raw(&stored, 4).is_err());
-        // "a", and 258 copies of it.
-        let copies = [0x4B, 0x1C, 0x05, 0x00];
-        let (out, _) = inflate_raw(&copies, 1000).unwrap();
-        assert!(out.len() > 250 && inflate_raw(&copies, 200).is_err());
         let brotli = [0x0b, 0x02, 0x80, b'h', b'e', b'l', b'l', b'o', 0x03];
         assert_eq!(brotli::decompress(&brotli).unwrap().0, b"hello");
         assert!(brotli::decompress_at_most(&brotli, 5).is_ok());
         assert!(brotli::decompress_at_most(&brotli, 4).is_err());
+    }
+
+    /// Counts the memory of each thread, and the most it had.
+    struct Counted;
+
+    thread_local! {
+        static MEMORY: std::cell::Cell<(isize, isize)> = const { std::cell::Cell::new((0, 0)) };
+    }
+
+    fn count(bytes: isize) {
+        let _ = MEMORY.try_with(|memory| {
+            let (now, most) = memory.get();
+            memory.set((now + bytes, most.max(now + bytes)));
+        });
+    }
+
+    unsafe impl std::alloc::GlobalAlloc for Counted {
+        unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+            count(layout.size() as isize);
+            std::alloc::System.alloc(layout)
+        }
+        unsafe fn dealloc(&self, at: *mut u8, layout: std::alloc::Layout) {
+            count(-(layout.size() as isize));
+            std::alloc::System.dealloc(at, layout)
+        }
+    }
+
+    #[global_allocator]
+    static COUNTED: Counted = Counted;
+
+    #[test]
+    fn compressed_data_stops_at_the_limit() {
+        // A table of codes, and then each byte of zero is 1032 more of them.
+        let mut deflate = vec![0xec, 0xc1, 0x01, 0x01, 0, 0, 0, 0x80, 0x90, 0xfe, 0xaf, 0xee, 0x08, 0x0a];
+        deflate.resize(300_000, 0);
+        let zlib = [&[0x78, 0xda], &deflate[..]].concat();
+        let brotli = include_bytes!("../tests/data/zeros_300_mb.br");
+        let streams: [(&[u8; 4], &[u8]); 3] = [(b"zlib", &zlib), (b"defl", &deflate), (b"brot", brotli)];
+        for (comp_type, data) in streams {
+            let cmp = CmpConfig { comp_type: *comp_type, entity: 0 };
+            for limit in [0, 1 << 20, 20 << 20] {
+                let (before, _) = MEMORY.get();
+                MEMORY.set((before, before));
+                let error = decompress_entities(data, &cmp, limit).unwrap_err();
+                let most = MEMORY.get().1 - before;
+                assert!(error.0.contains("long"), "{error}");
+                // A vector doubles, and has the old and the new half for a moment.
+                assert!(most <= 3 * limit as isize + (1 << 20), "{most} bytes for {limit}");
+            }
+        }
+        // All streams of an item together.
+        let stored = [1, 5, 0, 0xFA, 0xFF, 1, 2, 3, 4, 5].repeat(3);
+        let cmp = CmpConfig { comp_type: *b"defl", entity: 0 };
+        assert_eq!(decompress_entities(&stored, &cmp, 15).unwrap().len(), 15);
+        assert!(decompress_entities(&stored, &cmp, 14).is_err());
     }
 }

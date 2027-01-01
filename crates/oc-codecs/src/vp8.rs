@@ -5,9 +5,13 @@
 //! whose first byte carries a plausible VP8 frame tag (version field
 //! 0..=3).
 
-use std::collections::VecDeque;
+use std::sync::Arc;
 
-use oc_media::{fourcc, Chroma, Codec, CodecInfo, Color, Config, Decoder as FrameDecoder, Frame, FrameInfo, Plane};
+use oc_media::{
+    fourcc, Buffer, Chroma, Codec, CodecInfo, Color, Config, Decoder as FrameDecoder, Frame, FrameInfo,
+    Plane, Samples,
+};
+use oc_vp8::Picture;
 
 /// The VP8 codec descriptor.
 pub static VP8: Vp8 = Vp8;
@@ -31,10 +35,9 @@ impl Codec for Vp8 {
         &INFO
     }
 
-    fn create_with_threads(&self, _: usize) -> Box<dyn FrameDecoder> {
+    fn create_with_threads(&self, threads: usize) -> Box<dyn FrameDecoder> {
         Box::new(Vp8Decoder {
-            state: oc_vp8::DecoderState::new(),
-            pending: VecDeque::new(),
+            state: oc_vp8::DecoderState::with_threads(threads),
         })
     }
 
@@ -63,49 +66,59 @@ impl Codec for Vp8 {
 
 struct Vp8Decoder {
     state: oc_vp8::DecoderState,
-    pending: VecDeque<Frame>,
 }
 
 impl FrameDecoder for Vp8Decoder {
     fn decode(&mut self, unit: &[u8]) -> Result<Option<Frame>, String> {
-        let frames = self
-            .state
+        self.state
             .decode_packet(unit)
-            .map_err(|error| error.to_string())?;
-        for img in frames {
-            self.pending.push_back(frame_of(img)?);
-        }
-        Ok(self.pending.pop_front())
+            .map(|picture| picture.map(frame_of))
+            .map_err(|error| error.to_string())
     }
 
     fn flush(&mut self) -> Vec<Result<Frame, String>> {
-        self.pending.drain(..).map(Ok).collect()
+        self.state
+            .flush()
+            .into_iter()
+            .map(|picture| picture.map(frame_of).map_err(|error| error.to_string()))
+            .collect()
     }
 }
 
-/// Move the decoder's tightly packed planes into the neutral frame.
-/// VP8 is always 8-bit 4:2:0.
-fn frame_of(img: oc_vp8::Decoded) -> Result<Frame, String> {
-    let (width, height) = (img.width as usize, img.height as usize);
-    let pw = (width + 1) / 2;
-    let ph = (height + 1) / 2;
-    let [y, u, v] = img.planes;
-    Ok(Frame {
-        info: FrameInfo {
-            width,
-            height,
-            bit_depth: img.bit_depth,
-            chroma: Chroma::Yuv420,
-            // The only one it has (RFC 6386, section 9.2).
-            color: Color {
-                matrix: 6,
-                ..Color::default()
-            },
+/// The samples of a picture where the decoder has them.
+struct Shared(Picture);
+
+impl Buffer for Shared {
+    fn samples(&self, component: usize) -> Samples<'_> {
+        Samples::Bytes(self.0.samples(component))
+    }
+}
+
+/// The part of a picture to display. VP8 is always 8-bit 4:2:0.
+fn frame_of(picture: Picture) -> Frame {
+    let info = FrameInfo {
+        width: picture.width as usize,
+        height: picture.height as usize,
+        bit_depth: 8,
+        chroma: Chroma::Yuv420,
+        // The only one it has (RFC 6386, section 9.2).
+        color: Color {
+            matrix: 6,
+            ..Color::default()
         },
-        y: Plane::new(y, width, height),
-        u: Some(Plane::new(u, pw, ph)),
-        v: Some(Plane::new(v, pw, ph)),
-    })
+    };
+    let planes = [0, 1, 2].map(|plane| (picture.stride(plane), picture.plane_size(plane)));
+    let buffer: Arc<dyn Buffer> = Arc::new(Shared(picture));
+    let plane = |component: usize| {
+        let (stride, (width, height)) = planes[component];
+        Plane::of(Arc::clone(&buffer), component, stride, [0, 0, width, height])
+    };
+    Frame {
+        info,
+        y: plane(0),
+        u: Some(plane(1)),
+        v: Some(plane(2)),
+    }
 }
 
 #[cfg(test)]
@@ -125,11 +138,17 @@ mod tests {
         let data = kf64();
         let units = VP8.split(&data, 0).expect("the asset splits as one packet");
         assert_eq!(units.len(), 1);
-        let mut decoder = VP8.create();
-        let frame = decoder
+        let frame = VP8
+            .create_with_threads(1)
             .decode(units[0])
             .unwrap()
             .expect("the keyframe is shown");
+        // With more threads it may only come at the end.
+        let mut decoder = VP8.create();
+        let mut frames = Vec::from_iter(decoder.decode(units[0]).transpose());
+        frames.extend(decoder.flush());
+        assert_eq!(frames.len(), 1);
+        assert!(frames[0].is_ok());
         assert_eq!((frame.info.width, frame.info.height), (64, 64));
         assert_eq!(frame.info.bit_depth, 8);
         assert_eq!(frame.info.chroma, Chroma::Yuv420);

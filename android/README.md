@@ -628,7 +628,7 @@ available via `tests/corpus.ps1` downloads for manual checks.
   exist (by design — everything is on-device); in-viewer rotate is
   future work if wanted.
 - **Video editor limits**: the volume cannot go above that of the
-  source, and cannot change for sound that the app does not play (Opus, ALAC, FLAC,
+  source, and cannot change for sound that the app does not play (Opus, FLAC,
   AC-3, uncompressed). Coding pictures again takes a quarter of the length of a 1080p
   video on an Apple M2 and as long as a 4K one at 30 frames per second; longer on a
   phone, which was not measured. It needs more space for the same quality than

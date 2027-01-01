@@ -100,23 +100,20 @@ pub fn decode(data: &[u8]) -> Result<Image> {
 
 fn decode_vp8(data: &[u8], alph: Option<&[u8]>) -> Result<Image> {
     let mut dec = oc_vp8::DecoderState::new();
-    let frames = dec.decode_packet(data).map_err(|e| format!("webp: VP8: {e}"))?;
-    let frame = frames.last().ok_or("webp: VP8 produced no frame")?;
+    let frame = dec.decode_packet(data).map_err(|e| format!("webp: VP8: {e}"))?;
+    let frame = frame.ok_or("webp: VP8 produced no frame")?;
     let w = frame.width as usize;
     let h = frame.height as usize;
-    let [y, u, v] = &frame.planes;
-    let cw = (w + 1) / 2;
-    let ch = (h + 1) / 2;
     let alpha = alph.map(|a| decode_alpha(a, w, h)).transpose()?;
     let mut rgba = vec![0u8; w * h * 4];
     let mut has_alpha = false;
+    let line = |plane: usize, row: usize| &frame.samples(plane)[row * frame.stride(plane)..];
     for row in 0..h {
+        let (y, u, v) = (line(0, row), line(1, row / 2), line(2, row / 2));
         for x in 0..w {
-            let yv = y[row * w + x].min(255) as i32;
-            let cx = (x / 2).min(cw - 1);
-            let cy = (row / 2).min(ch - 1);
-            let cb = u[cy * cw + cx].min(255) as i32 - 128;
-            let cr = v[cy * cw + cx].min(255) as i32 - 128;
+            let yv = y[x] as i32;
+            let cb = u[x / 2] as i32 - 128;
+            let cr = v[x / 2] as i32 - 128;
             let l = (yv - 16) * 298;
             let r = ((l + 409 * cr + 128) >> 8).clamp(0, 255) as u8;
             let g = ((l - 100 * cb - 208 * cr + 128) >> 8).clamp(0, 255) as u8;

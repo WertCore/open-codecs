@@ -10,8 +10,10 @@
 
 use std::fs::File;
 use std::io::{BufWriter, Write};
+use std::process::ExitCode;
 
 use oc_cli::avi::AviWriter;
+use oc_cli::output::check_paths;
 use oc_cli::picture_hash::Verifier;
 use oc_hevc::picture::{Picture, Plane};
 use oc_hevc::{DecodedFrame, Decoder, Stored};
@@ -34,7 +36,7 @@ struct Preview {
 /// Where decoded pictures go.
 enum Sink {
     /// Raw planes, 16 bit per sample when the stream is deeper than 8 bit.
-    Raw(BufWriter<File>),
+    Raw { path: String, out: Option<BufWriter<File>> },
     /// Uncompressed AVI, always 8 bit.
     Avi {
         path: String,
@@ -47,7 +49,13 @@ enum Sink {
 impl Sink {
     fn write(&mut self, frame: DecodedFrame, preview: Option<(usize, usize)>) -> std::io::Result<()> {
         match self {
-            Sink::Raw(out) => {
+            Sink::Raw { path, out } => {
+                if out.is_none() {
+                    *out = Some(BufWriter::new(File::create(path)?));
+                }
+                let Some(out) = out else {
+                    return Ok(());
+                };
                 match preview {
                     Some((w, h)) => {
                         let p = preview_planes(&frame.into_picture(), w, h);
@@ -78,11 +86,24 @@ impl Sink {
         }
     }
 
-    fn finish(self) -> std::io::Result<()> {
+    /// Completes the file, if anything was written.
+    fn finish(&mut self) -> std::io::Result<()> {
         match self {
-            Sink::Raw(mut out) => out.flush(),
-            Sink::Avi { writer: Some(w), .. } => w.finish(),
-            Sink::Avi { writer: None, .. } => Ok(()),
+            Sink::Raw { out, .. } => out.take().map_or(Ok(()), |mut out| out.flush()),
+            Sink::Avi { writer, .. } => writer.take().map_or(Ok(()), AviWriter::finish),
+        }
+    }
+}
+
+impl Drop for Sink {
+    fn drop(&mut self) {
+        let path = match self {
+            Sink::Raw { path, out: Some(_) } => path.clone(),
+            Sink::Avi { path, writer: Some(_), .. } => path.clone(),
+            _ => return,
+        };
+        if self.finish().is_ok() {
+            eprintln!("{path}: has the pictures before the error");
         }
     }
 }
@@ -142,20 +163,31 @@ fn emit(
     written: &mut usize,
     frames: usize,
     verbose: bool,
-) -> bool {
+) -> Result<bool, Failed> {
     let (poc, (width, height)) = (frame.poc(), frame.plane_size(0));
     if let Err(e) = sink.write(frame, preview) {
         eprintln!("write failed: {}", e);
-        std::process::exit(1);
+        return Err(Failed);
     }
     *written += 1;
     if verbose {
         eprintln!("picture {} poc {} size {}x{}", written, poc, width, height);
     }
-    *written < frames
+    Ok(*written < frames)
 }
 
-fn main() {
+/// What was wrong has been printed. An exit in the middle would leave the file
+/// without its end.
+struct Failed;
+
+fn main() -> ExitCode {
+    match decode() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(Failed) => ExitCode::FAILURE,
+    }
+}
+
+fn decode() -> Result<(), Failed> {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 3 {
         usage();
@@ -207,6 +239,11 @@ fn main() {
         }
     }
 
+    if let Err(e) = check_paths(&args[1], &args[2]) {
+        eprintln!("{}: {}", args[1], e);
+        return Err(Failed);
+    }
+
     // MP4 files keep the parameter sets in the sample entry; Annex-B streams
     // carry them in band, so both are decoded by the same loop below.
     let movie = if is_mp4(&args[1]) {
@@ -227,7 +264,7 @@ fn main() {
             writer: None,
         }
     } else {
-        Sink::Raw(BufWriter::new(File::create(&args[2]).expect("create failed")))
+        Sink::Raw { path: args[2].clone(), out: None }
     };
 
     let threads = threads.unwrap_or_else(oc_media::default_threads);
@@ -241,7 +278,7 @@ fn main() {
                 for nal in nalus {
                     if let Err(e) = decoder.decode_frame(nal) {
                         eprintln!("parameter set array {} ({} bytes): {}", nal_type, nal.len(), e);
-                        std::process::exit(1);
+                        return Err(Failed);
                     }
                 }
             }
@@ -256,14 +293,14 @@ fn main() {
                     Ok(p) => p,
                     Err(e) => {
                         eprintln!("sample {}: {}", idx, e);
-                        std::process::exit(1);
+                        return Err(Failed);
                     }
                 };
                 if let Some(pic) = pic {
                     if let Some(verifier) = &mut verifier {
                         verifier.frame(&pic);
                     }
-                    if !emit(&mut sink, preview, pic, &mut written, frames, verbose) {
+                    if !emit(&mut sink, preview, pic, &mut written, frames, verbose)? {
                         complete = false;
                         break 'samples;
                     }
@@ -275,39 +312,39 @@ fn main() {
             Ok(d) => d,
             Err(e) => {
                 eprintln!("{}: {}", args[1], e);
-                std::process::exit(1);
+                return Err(Failed);
             }
         };
         let movie = match oc_mkv::Movie::open(&data) {
             Ok(m) => m,
             Err(e) => {
                 eprintln!("{}: {}", args[1], e);
-                std::process::exit(1);
+                return Err(Failed);
             }
         };
         let track = match movie.video_track() {
             Some(t) => t,
             None => {
                 eprintln!("no video track");
-                std::process::exit(1);
+                return Err(Failed);
             }
         };
         if track.codec_id != "V_MPEGH/ISO/HEVC" {
             eprintln!("video track is {}, not HEVC", track.codec_id);
-            std::process::exit(1);
+            return Err(Failed);
         }
-        let hvcc = match oc_mp4::hvcc::HvcC::parse(track.codec_private) {
+        let hvcc = match oc_mp4::hvcc::HvcC::parse(&track.codec_private) {
             Ok(h) => h,
             Err(e) => {
                 eprintln!("bad HEVCCodecPrivate: {}", e);
-                std::process::exit(1);
+                return Err(Failed);
             }
         };
         for (nal_type, _complete, nalus) in &hvcc.arrays {
             for nal in nalus {
                 if let Err(e) = decoder.decode_frame(nal) {
                     eprintln!("parameter set array {} ({} bytes): {}", nal_type, nal.len(), e);
-                    std::process::exit(1);
+                    return Err(Failed);
                 }
             }
         }
@@ -315,28 +352,42 @@ fn main() {
             Some(i) => i,
             None => {
                 eprintln!("video track missing from track list");
-                std::process::exit(1);
+                return Err(Failed);
             }
         };
         let ls = hvcc.length_size();
+        let mut frame_decoder = match movie.frame_decoder(tix) {
+            Ok(decoder) => decoder,
+            Err(e) => {
+                eprintln!("{}: {}", args[1], e);
+                return Err(Failed);
+            }
+        };
         'mkv_samples: for (idx, sample) in movie
             .samples
             .iter()
             .enumerate()
             .filter(|(_, s)| s.track == tix && !s.discardable)
         {
+            let frame = match frame_decoder.decode(sample.stored) {
+                Ok(frame) => frame,
+                Err(e) => {
+                    eprintln!("sample {}: {}", idx, e);
+                    return Err(Failed);
+                }
+            };
             let mut pos = 0usize;
-            while pos + ls <= sample.data.len() {
+            while pos + ls <= frame.len() {
                 let mut nlen = 0usize;
-                for &b in &sample.data[pos..pos + ls] {
+                for &b in &frame[pos..pos + ls] {
                     nlen = (nlen << 8) | b as usize;
                 }
                 pos += ls;
-                if pos + nlen > sample.data.len() {
+                if pos + nlen > frame.len() {
                     eprintln!("sample {}: truncated NAL", idx);
-                    std::process::exit(1);
+                    return Err(Failed);
                 }
-                let nal = &sample.data[pos..pos + nlen];
+                let nal = &frame[pos..pos + nlen];
                 if let Some(verifier) = &mut verifier {
                     verifier.unit(nal);
                 }
@@ -344,7 +395,7 @@ fn main() {
                     Ok(p) => p,
                     Err(e) => {
                         eprintln!("sample {}: {}", idx, e);
-                        std::process::exit(1);
+                        return Err(Failed);
                     }
                 };
                 pos += nlen;
@@ -352,7 +403,7 @@ fn main() {
                     if let Some(verifier) = &mut verifier {
                         verifier.frame(&pic);
                     }
-                    if !emit(&mut sink, preview, pic, &mut written, frames, verbose) {
+                    if !emit(&mut sink, preview, pic, &mut written, frames, verbose)? {
                         complete = false;
                         break 'mkv_samples;
                     }
@@ -364,21 +415,21 @@ fn main() {
             Ok(d) => d,
             Err(e) => {
                 eprintln!("{}: {}", args[1], e);
-                std::process::exit(1);
+                return Err(Failed);
             }
         };
         let movie = match oc_avi::Movie::open(&data) {
             Ok(m) => m,
             Err(e) => {
                 eprintln!("{}: {}", args[1], e);
-                std::process::exit(1);
+                return Err(Failed);
             }
         };
         let track = match movie.video_track() {
             Some(t) => t,
             None => {
                 eprintln!("no video track");
-                std::process::exit(1);
+                return Err(Failed);
             }
         };
         if track.codec != oc_avi::Codec::Hevc {
@@ -387,13 +438,13 @@ fn main() {
                 track.codec_tag,
                 track.codec.name()
             );
-            std::process::exit(1);
+            return Err(Failed);
         }
         let config = match oc_media::Codec::parse_config(&oc_codecs::hevc::HEVC, track.extradata) {
             Ok(c) => c,
             Err(e) => {
                 eprintln!("bad HEVC extradata: {}", e);
-                std::process::exit(1);
+                return Err(Failed);
             }
         };
         for parameter_set in &config.parameter_sets {
@@ -403,14 +454,14 @@ fn main() {
                     parameter_set.len(),
                     e
                 );
-                std::process::exit(1);
+                return Err(Failed);
             }
         }
         let tix = match movie.track_index(track.number) {
             Some(i) => i,
             None => {
                 eprintln!("video track missing from track list");
-                std::process::exit(1);
+                return Err(Failed);
             }
         };
         'avi_samples: for (idx, sample) in movie
@@ -423,7 +474,7 @@ fn main() {
                 Some(u) => u,
                 None => {
                     eprintln!("sample {}: unrecognized HEVC framing", idx);
-                    std::process::exit(1);
+                    return Err(Failed);
                 }
             };
             for nal in units {
@@ -434,14 +485,14 @@ fn main() {
                     Ok(p) => p,
                     Err(e) => {
                         eprintln!("sample {}: {}", idx, e);
-                        std::process::exit(1);
+                        return Err(Failed);
                     }
                 };
                 if let Some(pic) = pic {
                     if let Some(verifier) = &mut verifier {
                         verifier.frame(&pic);
                     }
-                    if !emit(&mut sink, preview, pic, &mut written, frames, verbose) {
+                    if !emit(&mut sink, preview, pic, &mut written, frames, verbose)? {
                         complete = false;
                         break 'avi_samples;
                     }
@@ -453,32 +504,32 @@ fn main() {
             Ok(d) => d,
             Err(e) => {
                 eprintln!("{}: {}", args[1], e);
-                std::process::exit(1);
+                return Err(Failed);
             }
         };
         let movie = match oc_ts::Movie::open(&data) {
             Ok(m) => m,
             Err(e) => {
                 eprintln!("{}: {}", args[1], e);
-                std::process::exit(1);
+                return Err(Failed);
             }
         };
         let track = match movie.video_track() {
             Some(t) => t,
             None => {
                 eprintln!("no video track");
-                std::process::exit(1);
+                return Err(Failed);
             }
         };
         if track.codec != oc_ts::Codec::Hevc {
             eprintln!("video track is {}, not HEVC", track.codec.name());
-            std::process::exit(1);
+            return Err(Failed);
         }
         let tix = match movie.track_index(track.pid) {
             Some(i) => i,
             None => {
                 eprintln!("video track missing from track list");
-                std::process::exit(1);
+                return Err(Failed);
             }
         };
         'ts_samples: for (idx, sample) in movie
@@ -495,14 +546,14 @@ fn main() {
                     Ok(p) => p,
                     Err(e) => {
                         eprintln!("sample {}: {}", idx, e);
-                        std::process::exit(1);
+                        return Err(Failed);
                     }
                 };
                 if let Some(pic) = pic {
                     if let Some(verifier) = &mut verifier {
                         verifier.frame(&pic);
                     }
-                    if !emit(&mut sink, preview, pic, &mut written, frames, verbose) {
+                    if !emit(&mut sink, preview, pic, &mut written, frames, verbose)? {
                         complete = false;
                         break 'ts_samples;
                     }
@@ -521,14 +572,14 @@ fn main() {
                 Ok(p) => p,
                 Err(e) => {
                     eprintln!("NAL {}: {}", idx, e);
-                    std::process::exit(1);
+                    return Err(Failed);
                 }
             };
             if let Some(pic) = pic {
                 if let Some(verifier) = &mut verifier {
                     verifier.frame(&pic);
                 }
-                if !emit(&mut sink, preview, pic, &mut written, frames, verbose) {
+                if !emit(&mut sink, preview, pic, &mut written, frames, verbose)? {
                     complete = false;
                     break 'nals;
                 }
@@ -536,34 +587,41 @@ fn main() {
         }
         if found == 0 {
             eprintln!("{}: no Annex-B NAL units", args[1]);
-            std::process::exit(1);
+            return Err(Failed);
         }
     }
     if complete {
         let mut rest = decoder.flush();
         while let Some(pic) = rest.next_frame() {
-            let pic = pic.unwrap_or_else(|e| {
-                eprintln!("end of stream: {}", e);
-                std::process::exit(1);
-            });
+            let pic = match pic {
+                Ok(pic) => pic,
+                Err(e) => {
+                    eprintln!("end of stream: {}", e);
+                    return Err(Failed);
+                }
+            };
             if let Some(verifier) = &mut verifier {
                 verifier.frame(&pic);
             }
-            if !emit(&mut sink, preview, pic, &mut written, frames, verbose) {
+            if !emit(&mut sink, preview, pic, &mut written, frames, verbose)? {
                 break;
             }
         }
     }
+    if written == 0 && frames > 0 {
+        eprintln!("{}: no picture could be decoded", args[1]);
+        return Err(Failed);
+    }
     if let Err(e) = sink.finish() {
         eprintln!("finish failed: {}", e);
-        std::process::exit(1);
+        return Err(Failed);
     }
     eprintln!("decoded {} pictures", written);
     if let Some(verifier) = verifier {
         let (pictures, matching) = verifier.finish();
         eprintln!("{matching} of {pictures} pictures match an MD5 in the stream");
         if matching < pictures || pictures == 0 {
-            std::process::exit(1);
+            return Err(Failed);
         }
     }
     if stats {
@@ -584,6 +642,7 @@ fn main() {
             if t.ns_per_bit() > 0.0 { 1e3 / t.ns_per_bit() } else { 0.0 },
         );
     }
+    Ok(())
 }
 
 /// Writes the part to display. All samples take two bytes when those of one

@@ -126,7 +126,7 @@ fn playback_goes_on_after_a_damaged_picture() {
 
 #[test]
 fn damage_anywhere_does_not_panic() {
-    for name in CLIPS.into_iter().chain(["aac.mp4", "mp3.mp4"]) {
+    for name in CLIPS.into_iter().chain(["aac.mp4", "mp3.mp4", "alac.m4a", "alac.mkv"]) {
         let data = clip(name);
         for at in (0..data.len()).step_by(data.len() / 60) {
             let mut data = data.clone();
@@ -150,12 +150,14 @@ fn damaged_audio_is_silent_for_as_long() {
         let samples = std::iter::from_fn(next).flatten().collect::<Vec<f32>>();
         (samples, player.lost_audio())
     };
-    for name in ["aac.mp4", "mp3.mp4"] {
+    for name in ["aac.mp4", "mp3.mp4", "alac.m4a"] {
         let mut data = clip(name);
         let (good, lost) = all(data.clone());
         assert!(good.len() > 20_000 && lost == 0, "{name}");
         let movie = oc_mp4::parse(&data).unwrap();
-        let (offset, size) = movie.audio_track().unwrap().sample_table()[5];
+        let table = movie.audio_track().unwrap().sample_table();
+        // The first of ALAC, which has few.
+        let (offset, size) = table[5.min(table.len() / 8)];
         data[offset as usize..][..size as usize].fill(0xff);
         let (damaged, lost) = all(data);
         assert_eq!((damaged.len(), lost), (good.len(), 1), "{name}");
@@ -171,7 +173,7 @@ fn sound(player: &mut Player) -> Vec<f32> {
 
 #[test]
 fn sound_after_a_seek_is_that_from_the_start() {
-    for name in ["aac.mp4", "mp3.mp4", "mp3.mkv", "pcm.wav"] {
+    for name in ["aac.mp4", "mp3.mp4", "mp3.mkv", "alac.m4a", "alac.mkv", "pcm.wav"] {
         let mut player = open(name, 1);
         let info = player.info().audio.clone().unwrap();
         let channels = usize::from(info.channels);
@@ -236,7 +238,7 @@ fn an_absurd_gap_is_no_gap() {
 
 #[test]
 fn a_file_plays_like_its_bytes() {
-    for name in CLIPS.into_iter().chain(["aac.mp4", "mp3.mkv", "pcm.wav"]) {
+    for name in CLIPS.into_iter().chain(["aac.mp4", "mp3.mkv", "alac.m4a", "pcm.wav"]) {
         let path = format!("{}/tests/data/{name}", env!("CARGO_MANIFEST_DIR"));
         let file = std::fs::File::open(&path).unwrap();
         let mut bytes = open(name, 1);
@@ -246,6 +248,40 @@ fn a_file_plays_like_its_bytes() {
             bytes = open(name, 1);
         }
     }
+}
+
+#[test]
+fn lossless_sound_keeps_every_sample() {
+    let mut player = open("alac.m4a", 1);
+    let info = player.info().audio.clone().unwrap();
+    assert_eq!((&info.codec[..], info.sample_rate, info.channels), ("alac", 16_000, 2));
+    let samples = sound(&mut player);
+    assert_eq!(samples.len(), 2 * 19_200);
+    assert!(sound(&mut open("alac.mkv", 1)) == samples);
+    // Two tones, as they were written to 16 bits.
+    for (n, frame) in samples.chunks(2).enumerate() {
+        for (sample, (level, tone)) in frame.iter().zip([(0.4, 440.0), (0.3, 660.0)]) {
+            let wave = level * (std::f64::consts::TAU * tone * n as f64 / 16_000.0).sin();
+            let sample = f64::from(*sample) * 32_768.0;
+            assert!(sample.fract() == 0.0 && (sample - wave * 32_768.0).abs() <= 1.0, "{n}");
+        }
+    }
+}
+
+/// The frames have no first bytes and are compressed, and so is the cookie.
+#[test]
+fn packed_frames_of_matroska_play() {
+    let mut data = clip("packed.mkv");
+    let samples = sound(&mut Player::from_bytes(data.clone()).unwrap());
+    assert_eq!(samples.len(), 2 * 4410);
+    let loud = samples.iter().filter(|sample| sample.abs() > 0.01).count();
+    assert!(loud > 4000, "{loud}");
+    // The first `ContentCompAlgo`, now bzlib.
+    let at = data.windows(2).position(|id| id == [0x42, 0x54]).unwrap();
+    assert_eq!(data[at + 10], 3);
+    data[at + 10] = 1;
+    let error = Player::from_bytes(data).err().unwrap();
+    assert!(error.0.contains("bzlib"), "{error}");
 }
 
 #[test]

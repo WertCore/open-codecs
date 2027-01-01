@@ -1,0 +1,13 @@
+[package]
+name = "oc-caf"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Dependency free Core Audio Format (CAF) reader"
+
+[lib]
+name = "oc_caf"
+path = "src/lib.rs"
+
+[dependencies]

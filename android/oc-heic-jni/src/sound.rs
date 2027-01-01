@@ -143,7 +143,7 @@ impl Coder {
         })
     }
 
-    fn until(&mut self, ns: i64, writer: &mut Mp4Writer) -> Result<(), String> {
+    pub fn until(&mut self, ns: i64, writer: &mut Mp4Writer) -> Result<(), String> {
         let ticks = ns as i128 * self.rate as i128 / 1_000_000_000;
         while (self.written as i128) < ticks {
             let Some(mut encoder) = self.encoder.take() else { break };
