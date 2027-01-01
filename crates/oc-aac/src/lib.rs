@@ -1292,7 +1292,7 @@ mod tests {
             let mut data = vec![0; 1 + length];
             data[0] = second;
             let mut br = BitReader::new(&data);
-            skip_fill_element(&mut br, 15).unwrap();
+            skip_fill_element(&mut br, 15, false).unwrap();
             assert_eq!(br.bits_left(), 0);
         }
     }
