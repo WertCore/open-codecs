@@ -70,7 +70,8 @@ fn level(samples: &[f32]) -> f64 {
 #[test]
 fn every_tool_decodes_as_it_did_when_it_was_compared() {
     use Speaker::*;
-    let cases: [((&str, &[u8]), &[Measure]); 19] = [
+    type Case<'a> = ((&'a str, &'a [u8]), &'a [Measure]);
+    let cases: [Case; 19] = [
         (
             stream!("dual_mono.ac3"),
             &[

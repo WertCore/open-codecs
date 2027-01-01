@@ -353,7 +353,7 @@ impl Header {
         if self.lfe && bits.flag() {
             // 10 dB minus the code, and 4.5 dB less for each side (clause E.2.9).
             let db = 10.0 - bits.read(5) as f32 - 4.5;
-            self.mix.lfe = Some(10f32.powf(db / 20.0));
+            self.mix.lfe = Some(10f64.powf(f64::from(db) / 20.0) as f32);
         }
         if !self.may_convert {
             return;
@@ -393,7 +393,7 @@ impl Header {
 fn level(code: u32) -> f32 {
     match code & 7 {
         7 => 0.0,
-        code => 2f32.powf((2.0 - code as f32) / 4.0),
+        code => 2f64.powf((2.0 - f64::from(code)) / 4.0) as f32,
     }
 }
 

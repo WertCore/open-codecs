@@ -167,7 +167,7 @@ impl Extension {
         }
         if let Some(code) = channel.attenuation {
             // Table E.2.12
-            let gain = |n: u32| 2f32.powf(((u32::from(code) + 1) * n) as f32 / -15.0);
+            let gain = |n: u32| 2f64.powf(f64::from((u32::from(code) + 1) * n) / -15.0) as f32;
             let gains = [gain(1), gain(2), gain(3), gain(2), gain(1)];
             for band in (0..self.bands).filter(|&band| is_seam[band]) {
                 let first = self.band(band).start - 2;

@@ -412,7 +412,7 @@ impl Decoder {
                 };
                 if self.options.normalize_dialogue {
                     let level = self.substreams[0].frame.header.dialogue_level[number];
-                    *gain *= 10f32.powf((f32::from(level) - 31.0) / 20.0);
+                    *gain *= 10f64.powf((f64::from(level) - 31.0) / 20.0) as f32;
                 }
             }
         }

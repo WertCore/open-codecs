@@ -129,15 +129,15 @@ impl<R: Read + Seek> Walk<'_, R> {
         read.and_then(|_| self.source.take(size + 8).read_to_end(&mut data))
             .map_err(|error| Error::Io(error.to_string()))?;
         // The index of the other parts is not needed: these are walked through.
-        let mut lists = vec![12..data.len()];
-        while let Some(list) = lists.pop() {
-            let mut at = list.start;
-            while at + 8 <= list.end {
-                let next = at + 8 + u32_le(&data, at + 4) as usize;
+        let mut lists = Vec::from([(12, data.len())]);
+        while let Some((mut at, end)) = lists.pop() {
+            while at + 8 <= end {
+                let size = u32_le(&data, at + 4) as usize;
+                let next = (at + 8).saturating_add(size).min(end);
                 if data[at..at + 4] == CHUNK_INDX {
                     data[at..at + 4].copy_from_slice(&CHUNK_JUNK);
                 } else if data[at..at + 4] == CHUNK_LIST {
-                    lists.push(at + 12..next.min(list.end));
+                    lists.push((at + 12, next));
                 }
                 at = next + (next & 1);
             }

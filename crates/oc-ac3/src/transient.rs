@@ -1,6 +1,6 @@
 //! Covers the noise before a transient with the sound before that (clause E.2.7).
 
-use std::f32::consts::PI;
+use std::f64::consts::PI;
 
 use crate::frame::Transient;
 use crate::header::BLOCK;
@@ -92,10 +92,11 @@ fn remember(past: &mut Past, pcm: &[f32; BLOCK]) {
     past[REACH - BLOCK..].copy_from_slice(pcm);
 }
 
-/// Half a Hanning window, and 1 after it.
+/// Half a Hanning window, and 1 after it. In `f64`, as its cosine is the same after
+/// rounding on all systems.
 fn fade(at: i32, length: usize) -> f32 {
     match at as usize {
-        at if at < length => 0.5 - 0.5 * (PI * (at as f32 + 0.5) / length as f32).cos(),
+        at if at < length => (0.5 - 0.5 * (PI * (at as f64 + 0.5) / length as f64).cos()) as f32,
         _ => 1.0,
     }
 }
@@ -103,6 +104,7 @@ fn fade(at: i32, length: usize) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::f32::consts::PI;
 
     /// The pseudo code of clause E.2.7.2.
     fn reference(pcm: &mut [f32], at: usize, length: usize) {
