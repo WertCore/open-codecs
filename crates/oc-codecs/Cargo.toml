@@ -18,10 +18,11 @@ path = "src/bin/occodecs.rs"
 # it wants, such as `default-features = false, features = ["hevc"]`, neither
 # compiles nor links the others; tests/isolation.rs holds that.
 [features]
-default = ["av1", "avc", "hevc", "vp8", "vp9", "vvc"]
+default = ["av1", "avc", "hevc", "mjpeg", "vp8", "vp9", "vvc"]
 av1 = ["dep:oc-av1"]
 avc = ["dep:oc-avc"]
 hevc = ["dep:oc-hevc", "dep:oc-bitstream", "dep:oc-mp4"]
+mjpeg = ["dep:oc-mjpeg", "dep:oc-threads"]
 vp8 = ["dep:oc-vp8"]
 vp9 = ["dep:oc-vp9"]
 vvc = ["dep:oc-vvc", "dep:oc-bitstream"]
@@ -34,7 +35,9 @@ oc-av1 = { path = "../oc-av1", optional = true }
 oc-avc = { path = "../oc-avc", optional = true }
 oc-bitstream = { path = "../oc-bitstream", optional = true }
 oc-hevc = { path = "../oc-hevc", optional = true }
+oc-mjpeg = { path = "../oc-mjpeg", optional = true }
 oc-mp4 = { path = "../oc-mp4", optional = true }
+oc-threads = { path = "../oc-threads", optional = true }
 oc-vp8 = { path = "../oc-vp8", optional = true }
 oc-vp9 = { path = "../oc-vp9", optional = true }
 oc-vvc = { path = "../oc-vvc", optional = true }

@@ -26,6 +26,8 @@ pub mod av1;
 pub mod avc;
 #[cfg(feature = "hevc")]
 pub mod hevc;
+#[cfg(feature = "mjpeg")]
+pub mod mjpeg;
 #[cfg(feature = "vp8")]
 pub mod vp8;
 #[cfg(feature = "vp9")]
@@ -39,6 +41,8 @@ pub use av1::AV1;
 pub use avc::AVC;
 #[cfg(feature = "hevc")]
 pub use hevc::HEVC;
+#[cfg(feature = "mjpeg")]
+pub use mjpeg::MJPEG;
 #[cfg(feature = "vp8")]
 pub use vp8::VP8;
 #[cfg(feature = "vp9")]
@@ -62,6 +66,8 @@ pub static ALL: &[&'static dyn Codec] = &[
     &vp8::VP8,
     #[cfg(feature = "vvc")]
     &vvc::VVC,
+    #[cfg(feature = "mjpeg")]
+    &mjpeg::MJPEG,
 ];
 
 /// Every codec the build ships, in registration order.
@@ -168,13 +174,14 @@ mod tests {
     fn lookups_find_exactly_the_enabled_codecs() {
         // MP4 sample entries are lowercase; the modern Media Player looks
         // the registered input subtype up by these exact values.
-        let expected: [(&str, bool, bool, &[&[u8; 4]]); 6] = [
+        let expected: [(&str, bool, bool, &[&[u8; 4]]); 7] = [
             ("hevc", cfg!(feature = "hevc"), true, &[b"HEVC", b"hvc1", b"hev1", b"HVC1"]),
             ("av1", cfg!(feature = "av1"), true, &[b"AV01"]),
             ("vp9", cfg!(feature = "vp9"), true, &[b"VP90", b"vp09"]),
             ("vp8", cfg!(feature = "vp8"), true, &[]),
             ("avc", cfg!(feature = "avc"), false, &[b"H264"]),
             ("vvc", cfg!(feature = "vvc"), false, &[b"vvc1"]),
+            ("mjpeg", cfg!(feature = "mjpeg"), true, &[b"MJPG", b"jpeg"]),
         ];
         for (id, enabled, preferred, fourccs) in expected {
             let found = find(id).map(|codec| codec.info());
@@ -244,7 +251,7 @@ mod tests {
             (b"VP80", Some("vp8")),
             (b"VP90", Some("vp9")),
             (b"AV01", Some("av1")),
-            (b"MJPG", None),
+            (b"MJPG", Some("mjpeg")),
             (b"DIB ", None),
             (b"XVID", None),
             (b"ZZZZ", None),

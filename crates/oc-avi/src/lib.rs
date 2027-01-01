@@ -171,7 +171,8 @@ impl Codec {
     }
 
     /// Stable short name, also used as the `oc-codecs` registry id for codecs
-    /// the registry ships (`"hevc"`, `"avc"`, `"vp8"`, `"vp9"`, `"av1"`).
+    /// the registry ships (`"hevc"`, `"avc"`, `"vp8"`, `"vp9"`, `"av1"`,
+    /// `"mjpeg"`).
     pub fn name(self) -> &'static str {
         match self {
             Codec::Avc => "avc",
@@ -199,6 +200,7 @@ impl Codec {
             Codec::Vp8 => Some("vp8"),
             Codec::Vp9 => Some("vp9"),
             Codec::Av1 => Some("av1"),
+            Codec::Mjpeg => Some("mjpeg"),
             _ => None,
         }
     }
