@@ -34,6 +34,7 @@ oc-flac = { path = "../oc-flac" }
 oc-ogg = { path = "../oc-ogg" }
 oc-wav = { path = "../oc-wav" }
 oc-heif = { path = "../oc-heif" }
+oc-dts = { path = "../oc-dts" }
 oc-vorbis = { path = "../oc-vorbis" }
 
 [dev-dependencies]

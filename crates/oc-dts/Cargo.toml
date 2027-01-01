@@ -1,0 +1,14 @@
+[package]
+name = "oc-dts"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "DTS Coherent Acoustics and DTS-HD decoder written from ETSI TS 102 114"
+
+[lib]
+name = "oc_dts"
+path = "src/lib.rs"
+
+[dependencies]
+oc-bitstream = { path = "../oc-bitstream" }

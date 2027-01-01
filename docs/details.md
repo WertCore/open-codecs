@@ -44,13 +44,14 @@ These rules are non-negotiable for all current and future codecs.
 | H.264 / AVC decoder (`oc-avc`) | Baseline, Main and High profiles, progressive 4:2:0 and 4:0:0 at 8 bits: CAVLC and CABAC; I, P and B slices with every partition and sub-partition; intra 4x4/8x8/16x16 and I_PCM; 4x4 and 8x8 transforms with scaling matrices; spatial and temporal direct; explicit, implicit and default weighted prediction; multiple slices, constrained intra, list modification, MMCO, long-term references and gaps in `frame_num`; POC types 0, 1 and 2; frame pictures of field-capable sequences; cropping; deblocking. Bit-exact on every accepted stream: all 101 decodable ITU-T H.264.1 conformance bitstreams match FFmpeg (`tests/avc_conformance.ps1`), 95 of them also the JM reference YUV shipped with them (93 through the script's `-jm` option, two monochrome streams compared in luma by hand); `tests/avc.ps1` adds 40 libx264 and hand-built clips (including two SPS switches), a damaged stream that must be reported and 5 named rejections; eight VideoToolbox-encoded streams match too; `cargo test -p oc-avc` pins 13 committed clips by hash, single- and frame-threaded. Field pictures, MBAFF, 4:2:2/4:4:4, bit depth != 8, lossless transform bypass, FMO/ASO, SP/SI, data partitioning, redundant pictures and SVC/MVC are rejected by name (the other 94 conformance bitstreams). NEON/SSE2 kernels and frame threading; needs fewer cycles and less memory than FFmpeg 9.1 on an Apple M2, x86_64 not compared: see Design notes and Known gaps. Wired into the codec registry (`occodecs`) and `ocavcdecode` (Annex B and MP4 `avc1`) |
 | MP4 / ISOBMFF demuxer | Working: progressive and fragmented files (`moof`), compressed movie headers of QuickTime (`cmov`), files that were cut off, `hvcC` configuration, and audio tracks (`mp4a`/`.mp3`, `esds` → `AudioSpecificConfig`, `stsc`/`stsz`/`stco`, AAC priming offset, `alac` with QuickTime's sound entries, edit lists); `oc_mp4::read` leaves the samples in the file; single-track `hvc1` muxer (`oc_mp4::mux`) used by the encoder |
 | Matroska/WebM demuxer (`oc-mkv`) | Working: EBML header/Info (TimestampScale)/Tracks anywhere in the segment, multiple Segments, clusters with SimpleBlock/BlockGroup and Xiph/fixed-size/EBML lacing (per-lace timestamps, Discardable flag), BlockGroup DiscardPadding (signed), CRC-32 verification of info and tracks, Cues index, frames and `CodecPrivate` that were packed with zlib or had their first bytes stripped (`ContentEncodings`), elements of unknown size, files that were cut off or damaged (up to the last whole block, and on at the next cluster), path-based `OwnedMovie::open_file`, `IndexedMovie` that leaves the samples in the file, and a minimal muxer (`oc_mkv::mux`); wired into `ocdecode` (HEVC), `ocvp9decode`, `ocvp8decode` (V_VP8), `ocav1decode`, `ocaudio` (AAC/MP3/Vorbis/ALAC) and `ocprobe` — decodes bit-identically to FFmpeg on generated MKVs (`tests/mkv.ps1`); mutation-tested against corrupted inputs |
-| MPEG-TS demuxer (`oc-ts`) | Working: dependency-free 188-byte transport packets, PAT/PMT (including PMT before PAT), PES reassembly, adaptation fields (discontinuity, random access, PCR/OPCR, splicing, private data, extension), 33-bit PTS/DTS and 27 MHz PCR unwrapping, multiple programs, registration descriptors and bitstream classification for private-data AVC/HEVC/VP9/AV1, named errors for scrambling, continuity loss and truncation; wired into `ocdecode` (HEVC), `ocavcdecode`, `ocvp9decode`, `ocav1decode`, `ocaudio` (AAC/MP3) and `ocprobe`, and `oc_codecs::for_mpegts` for the video registry; bit-exact video against FFmpeg and aligned audio matching within 1e-4 on generated TS files (`tests/ts.ps1`); 192-byte M2TS and 204-byte Reed-Solomon framing rejected by name |
+| MPEG-TS demuxer (`oc-ts`) | Working: dependency-free 188-byte transport packets, also in the 192-byte form of M2TS, PAT/PMT (including PMT before PAT), PES reassembly, adaptation fields (discontinuity, random access, PCR/OPCR, splicing, private data, extension), 33-bit PTS/DTS and 27 MHz PCR unwrapping, multiple programs, registration descriptors and bitstream classification for private-data AVC/HEVC/VP9/AV1, named errors for scrambling, continuity loss and truncation; wired into `ocdecode` (HEVC), `ocavcdecode`, `ocvp9decode`, `ocav1decode`, `ocaudio` (AAC/MP3/DTS) and `ocprobe`, and `oc_codecs::for_mpegts` for the video registry; bit-exact video against FFmpeg and aligned audio matching within 1e-4 on generated TS files (`tests/ts.ps1`); 204-byte Reed-Solomon framing rejected by name |
 | AVI demuxer (`oc-avi`) | Working: dependency-free RIFF/AVI `hdrl` (`avih`, `strl`/`strh`/`strf`, optional `strn`, OpenDML `dmlh`), `movi` chunks including `LIST 'rec '` groups and odd-byte padding, `idx1` offset and keyframe resolution (checking the `movi` fourcc, data and list bases with a sequential fallback), video FOURCC and audio WAVEFORMATEX/extensible codec mapping, video/audio extradata, and per-stream nanosecond timestamps from `dwScale`/`dwRate` (fixed-size audio accumulates sample bytes). Wired into `ocdecode` (HEVC), `ocavcdecode`, `ocvp8decode`, `ocvp9decode`, `ocav1decode`, `ocaudio` (AAC/MP3/MPEG audio/PCM/float) and `ocprobe`, and into `oc_codecs::for_avi_codec`/`for_avi_track`; bit-exact video and sample-identical audio against FFmpeg on generated AVIs (`tests/avi.ps1`). RF64, OpenDML `AVIX` segments and `indx`/`ix##` extended indexes are rejected by name |
 | Native player (`ocplay`) | Working: Windows, decodes and displays without FFmpeg or Media Foundation |
 | Codec registry (`oc-media`, `oc-codecs`) | Working: platform-neutral `Codec`/`Decoder` traits and the list of shipped codecs; integrations and installers iterate it |
 | Media Foundation transform (`oc_mft.dll`) | Working: codec-agnostic `IMFTransform`, registered machine-wide by an elevated `install.ps1 -MediaFoundation`; verified bit exact through the transform and the MF source reader |
 | DirectShow filter (`oc_dshow.dll`) | Working: codec-agnostic, one class id per registry entry, bit exact on the 63 clip suite; per-user registration, no admin |
 | HEVC encoder | In progress: `oc-hevc-enc` (`ochevcenc`) — parameter sets, CABAC, MPM mode decision and coded residuals with TU splitting (32→16→8); **inter prediction** (`SequenceEncoder` I-B-B-P GOP: fractional-pel ME with QPEL/EPEL interpolation, merge/skip, AMVP/MVD with POC-scaled B-slice candidates, bi-predictive B slices, per-CU SAD mode decision) with Annex B or MP4 output (single-track `hvc1` muxer in `oc-mp4` with signed ctts for reordering); streams decode bit-identically in FFmpeg, libde265 and our decoder (47 dB PSNR at QP20 all-intra; `tests/enc.ps1` 15/15 incl. the 7-frame GOP, 20-frame POC wrap, QP0/QP51, a weighted fade sequence, and a libx265 weightp/weightb stream (flagged luma+chroma weights) decoded differing-0). **Weighted prediction** (per-slice luma gain/offset LSQ fit, denom 0..=7, P single-list and B symmetric both-lists tables, chroma defaults; identity fallback) is implemented; CU partitioning beyond 2Nx2N is next |
+| DTS decoder (`oc-dts`) | Core, DTS-ES, XXCH, 96/24 and DTS-HD High Resolution to `f32`, within 4 steps of 24 bits of the reference output on the public samples. DTS-HD Master Audio to integers: 0 differing samples on all public streams, at 48, 96 and 192 kHz. DTS:X decodes as its channel bed. DTS Express is rejected by name. From raw streams, `.dtshd`, WAVE, Matroska, MP4, MPEG-TS and M2TS. Some constants are measured because the standard does not print them; see [DTS and DTS-HD](dts.md) |
 | AAC-LC decoder (`oc-aac`) | Working: AAC-LC, ADTS and `AudioSpecificConfig`, 1024/128-sample frames, PNS/TNS/M-S/intensity stereo, short windows, 5.1/7.1 channel ordering; matches FFmpeg to f32 rounding |
 | Vorbis I decoder (`oc-vorbis`) | Working: dependency-free Vorbis I from the specification: Ogg framing (RFC 3533) with page CRC-32 and `continued`-flag validation, packet reassembly across pages and chained streams, identification/comment/setup headers, Huffman codebooks (including VQ lattice), floor 1 curve synthesis, residue formats 0/1/2 (interleaved and partitioned), channel coupling and inverse coupling, FFT-factored inverse MDCT with Vorbis windows and mixed-block overlap-add (faster than FFmpeg's decoder on a 30 s stereo file: 0.20 s vs 0.72 s), granule-position tail trimming, and Matroska `A_VORBIS` packed headers (`parse_packed_headers`). Bit-exact to f32 rounding vs FFmpeg's libvorbis oracle (correlation 1.000000, max diff ≤ 3.6e-7) on mono, stereo and 3.0/quad/5.0/5.1/6.1/7.1, 8-48 kHz, quality 0-9, silence, clicks, sweeps and noise (`tests/vorbis.ps1`, plus `ocvorbisdecode`, `ocaudio` and `ocprobe`). Floor type 0 (LSP) with a non-zero amplitude, multiplexed Ogg streams and chained streams with different parameters are rejected by name. Channel order is converted from Vorbis stream order to WAVE order (§4.3.9) on output |
 | MP3 decoder (`oc-mp3`) | Working: MPEG-1/2/2.5 Layer III, bit exact vs FFmpeg. Header, side info, scalefactors, Huffman with the bit reservoir, requantisation, M/S and intensity stereo, reordering, alias reduction, long/short IMDCT, polyphase synthesis, and LAME gapless trimming. Also decodes Layer I (384 samples/frame, 4-bit allocation, 6-bit scalefactors) and Layer II (allocation tables B.2a-d and MPEG-2, scfsi scalefactors, grouped 3/5/9-level codes, 36/18 slots): Layer II is bit-exact to f32 rounding on the corpus MP2 stream (correlation 1.000000, max diff 7.45e-7 vs FFmpeg's float decoder); Layer I plain stereo decodes and matches FFmpeg's mp1float on the ISO Layer I test vector (mp1-sample.mp1, 32 kHz stereo): correlation 1.000000, max diff 3.27e-5 (float32 rounding); Joint stereo (intensity stereo above bound) is decoded for both layers: Layer I matches mp1float on the ISO test vector (correlation 1.000000, 48 frames); Layer II matches mp2float on a synthetic joint-stereo stream (correlation 1.000000, max diff 2.3e-5). |
@@ -242,6 +243,7 @@ crates/oc-hevc   HEVC decoder: CABAC, prediction, transforms, deblock, SAO
 crates/oc-mp4    MP4/ISOBMFF demuxer
 crates/oc-avi    RIFF/AVI demuxer: hdrl/movi, stream headers, idx1 index
 crates/oc-ts     MPEG-TS demuxer: PAT/PMT, PES, adaptation fields, PCR/PTS
+crates/oc-dts    DTS and DTS-HD decoder: core, extensions, lossless
 crates/oc-aac    AAC-LC decoder: Huffman, scalefactors, TNS, PNS, stereo tools
 crates/oc-mp3    MPEG audio (MPEG-1/2/2.5 Layers I, II, III) decoder
 crates/oc-alac   Apple Lossless decoder: cookie, adaptive Rice code, predictor
@@ -257,7 +259,7 @@ crates/oc-dshow DirectShow decoder filter (oc_dshow.dll)
 crates/oc-fuzz   what the fuzz examples of the codecs share
 crates/oc-cli    ocdecode, ocprobe, ocpsdump, ocbitdump, ocyuvdiff, ocplay,
                  ocannexb (MP4 to Annex-B), ocslpatch (scaling lists),
-                 ocaudio (AAC/MP3/Vorbis/ALAC/FLAC/MP4/MKV/AVI/TS/WAV to WAV/raw),
+                 ocaudio (AAC/MP3/Vorbis/ALAC/DTS/FLAC/MP4/MKV/AVI/TS/WAV to WAV/raw),
                  ocheic (HEIC to PNG/PPM), ocmp3decode, ocvorbisdecode (Ogg Vorbis)
 tests/           regression suite and clip generators (PowerShell)
 install.ps1 per-user install; registers every codec the registry reports
@@ -593,8 +595,8 @@ reconstruction, so `ns/bin` is only meaningful alongside the other stages.
 and PCM in WAVE and CAF files, and `ocheic` decodes HEIF/HEIC stills. All are
 dependency-free and use the same decoder crates the registry and the native player use.
 
-AAC, Apple Lossless, PCM and the Vorbis of Matroska files are read packet by packet, so
-the memory does not grow with the audio but for the list of packets. MP3, Ogg, and
+AAC, Apple Lossless, DTS, PCM and the Vorbis of Matroska files are read packet by packet,
+so the memory does not grow with the audio but for the list of packets. MP3, Ogg, and
 anything in AVI or MPEG-TS, is read whole.
 
 A packet that cannot be decoded becomes silence of its length, and of a file that was cut
@@ -611,6 +613,8 @@ so and the exit code is 1. An output that is the input is refused.
 ```
 ocaudio input.aac output.wav          # 16-bit PCM WAVE
 ocaudio input.aac output.f32 --raw    # interleaved little-endian f32
+ocaudio input.dts output.wav          # DTS: 16 bits, or the depth of a Master Audio stream
+ocaudio input.dts output.wav --core   # only the core
 ocaudio input.m4a output.f32 --raw    # MP4 audio, our own demuxer
 ocaudio input.ogg output.f32 --raw    # Ogg/Vorbis (or Matroska A_VORBIS)
 ocaudio input.wav output.wav          # container/transcode check
@@ -628,6 +632,13 @@ track to its edit list, or if there is none
 subtracts the composition offset an encoder declares on its first sample,
 which is the AAC priming run; without that the output carries a silent
 1024-sample lead-in and runs one frame longer than a player's.
+
+`oc-dts` has a page of its own, [DTS and DTS-HD](dts.md): formats, exactness, speed
+and the constants that the standard does not print. `ocaudio` takes DTS from raw
+streams, `.dtshd`, WAVE (also when the header calls it PCM), Matroska, MP4 and
+MPEG-TS files, and names what a stream has beyond the output: a higher sampling
+frequency, or DTS:X. An access unit that loses its lossless part to damage is silence
+as well, not the sound of the core.
 
 `oc-vorbis` is a from-scratch Vorbis I decoder. It reads Ogg pages
 (RFC 3533) and verifies each page's CRC-32 and `continued` flag, reassembles
@@ -717,11 +728,20 @@ One thread on an Apple M2, CPU seconds, lowest of 7 interleaved runs, of 165 s o
 bits and 44.1 kHz, and 41 s at 24 bits and 96 kHz. FFmpeg 9.1 ran with `-threads 1 -f null`,
 CoreAudio through `ExtAudioFile`:
 
-@PERF@
+| | `oc-flac` | CoreAudio | FFmpeg | `ocaudio` | `afconvert` | `ffmpeg` |
+|---|---|---|---|---|---|---|
+| 16 bit, Apple's encoder | 0.053 | 0.150 | 0.19 | 0.12 | 0.19 | 0.21 |
+| 16 bit, FFmpeg's | 0.053 | 0.145 | 0.19 | 0.11 | 0.17 | 0.21 |
+| 16 bit, FFmpeg's at level 12 | 0.072 | 0.266 | 0.26 | 0.13 | 0.30 | 0.29 |
+| 24 bit, Apple's encoder | 0.033 | 0.130 | 0.11 | 0.08 | 0.15 | 0.13 |
+| 24 bit, FFmpeg's | 0.033 | 0.129 | 0.11 | 0.08 | 0.15 | 0.12 |
+| 24 bit, FFmpeg's at level 12 | 0.046 | 0.221 | 0.16 | 0.09 | 0.24 | 0.17 |
 
-The first column is the decoder alone with both checksums, without reading the file and
-without MD5; the others are whole programs. `ocaudio` also computes the MD5 sum,
-which takes about as long as all the rest and which the others do not do. The AVX2 code ran only
+The first column is the decoder alone with both checksums of the frames, without reading the
+file and without MD5; CoreAudio's reads the file, and FFmpeg's is the whole program with its
+start of about 0.03 s. The last three are programs that write a WAVE file. `ocaudio` also
+computes the MD5 sum, which takes about as long as all the rest. It needs 2.4 MB of memory,
+`afconvert` 10 MB and `ffmpeg` 18 MB. The AVX2 code ran only
 under Rosetta: its output is right, its speed on a real CPU is not known.
 
 The code of a residual and the prediction of a sample both wait for the one before, but not for
@@ -850,6 +870,12 @@ prediction chains) and requires zero differing samples against `dec265` for
 all 32 combinations. The patched streams decode to visibly different pictures
 than the originals, so a decoder that silently ignored the lists would fail.
 
+`tests\dts.ps1` compares the DTS samples of the FATE suite, which `fetch_corpus.ps1`
+downloads, with FFmpeg: steps of 24 bits for the lossy formats, 0 differing samples for
+the lossless streams. It also requires the same output from every container. `tests/dts_measure.py` repeats the
+measurement of the constants that the standard does not print, and
+`tests/dts_smooth.py` judges lossless output without another decoder.
+
 `tests\vp8.ps1` generates VP8 streams with libvpx-vp8 (single-frame, motion,
 odd sizes, two-pass altref with hidden packets, segmentation/2-4-8 token
 partitions, golden-refresh-heavy) plus a hand-built `vp08` MP4 from
@@ -889,8 +915,8 @@ CLIs decode the video through `oc-ts` bit-exactly (zero differing samples),
 and the audio aligned past encoder delay and matching FFmpeg within 1e-4 as
 in `tests/mkv.ps1`. FFmpeg's TS demuxer cannot identify private-data VP9/AV1 tracks, so
 those scripts remux the streams bit-for-bit from MKV and use FFmpeg's MKV
-decode as the oracle. It also checks `ocprobe` and named rejections for
-192-byte M2TS, 204-byte Reed-Solomon framing, truncation and unsupported
+decode as the oracle. It also checks 192-byte M2TS packets, `ocprobe` and named
+rejections for 204-byte Reed-Solomon framing, truncation and unsupported
 AC-3 audio.
 
 `tests\vorbis.ps1` generates Ogg/Vorbis fixtures with FFmpeg's libvorbis
@@ -1220,12 +1246,14 @@ Features that currently return `Unsupported` rather than decoding wrongly:
   errors instead of concealed
 * WAVE: only the sample encodings listed above; compressed WAVE formats are
   rejected
-* MPEG-TS (`oc-ts`): only 188-byte transport packets are demuxed; 192-byte
-  M2TS (timecode prefix) and 204-byte Reed-Solomon framing are rejected by
+* DTS (`oc-dts`): of DTS:X only the channel bed is decoded, and of lossless streams
+  at 352.8 and 384 kHz only the lowest band. DTS Express and the rarer forms listed
+  in [DTS and DTS-HD](dts.md) are rejected by name
+* MPEG-TS (`oc-ts`): 204-byte Reed-Solomon framing is rejected by
   name. Scrambled transport or PES streams, continuity-counter gaps without
   the adaptation discontinuity indicator, and truncated packets return named
   errors rather than concealed output. Private-data (`0x06`) tracks are
-  classified only for AVC, HEVC, VP9 and AV1 (by registration descriptor or
+  classified only for AVC, HEVC, VP9, AV1 and DTS (by registration descriptor or
   elementary-stream bitstream sniffing); other private-data, subtitle and
   teletext streams remain `Other` and are not decoded
 * AVI (`oc-avi`): `hdrl`/`movi`, `LIST 'rec '` groups and `idx1` are

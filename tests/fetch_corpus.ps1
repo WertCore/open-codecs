@@ -5,6 +5,7 @@
 #   aac/   - real AAC-ADTS/MP4 sources from samples.ffmpeg.org (FATE)
 #   mp3/   - real Layer III streams from samples.ffmpeg.org (FATE)
 #   wav/   - a real WAVE file from FATE
+#   dts/   - DTS and DTS-HD streams from FATE, for tests/dts.ps1
 #
 # MANIFEST.tsv records the exact source URL and SHA-256 of every file, so a
 # corpus can be audited without re-deriving where each clip came from.
@@ -14,7 +15,7 @@
 $ErrorActionPreference = 'Continue'
 $root = Split-Path -Parent $PSScriptRoot
 $dst = Join-Path $root '.scratch\corpus'
-New-Item -ItemType Directory -Force -Path (Join-Path $dst 'heic'), (Join-Path $dst 'aac'), (Join-Path $dst 'wav'), (Join-Path $dst 'mp3') | Out-Null
+New-Item -ItemType Directory -Force -Path (Join-Path $dst 'heic'), (Join-Path $dst 'aac'), (Join-Path $dst 'wav'), (Join-Path $dst 'mp3'), (Join-Path $dst 'dts') | Out-Null
 
 $script:sources = @{}
 
@@ -90,6 +91,33 @@ foreach ($name in $mp3Names) {
     Get-File ('https://samples.ffmpeg.org/A-codecs/MP3/' + $name) (Join-Path $dst ('mp3\' + $local))
 }
 
+Write-Host 'DTS (FATE) ...'
+$fateDts = @(
+    'dts.ts', 'dts_es.dts', 'dtsx_7.1.4_24bit.dts', 'master_audio_7.1_24bit.dts',
+    'dcadec-suite/core_51_24_48_768_0.dtshd',
+    'dcadec-suite/core_51_24_48_768_1.dtshd',
+    'dcadec-suite/x96_51_24_96_1509.dtshd',
+    'dcadec-suite/x96_xch_61_24_96_3840.dtshd',
+    'dcadec-suite/x96_xxch_71_24_96_3840.dtshd',
+    'dcadec-suite/xbr_51_24_48_3840.dtshd',
+    'dcadec-suite/xbr_xch_61_24_48_3840.dtshd',
+    'dcadec-suite/xbr_xxch_71_24_48_3840.dtshd',
+    'dcadec-suite/xch_61_24_48_768.dtshd',
+    'dcadec-suite/xll_51_16_192_768_0.dtshd',
+    'dcadec-suite/xll_51_16_192_768_1.dtshd',
+    'dcadec-suite/xll_51_24_48_768.dtshd',
+    'dcadec-suite/xll_51_24_48_none.dtshd',
+    'dcadec-suite/xll_71_24_48_768_0.dtshd',
+    'dcadec-suite/xll_71_24_48_768_1.dtshd',
+    'dcadec-suite/xll_71_24_96_768.dtshd',
+    'dcadec-suite/xll_x96_51_24_96_1509.dtshd',
+    'dcadec-suite/xll_xch_61_24_48_768.dtshd',
+    'dcadec-suite/xxch_71_24_48_2046.dtshd'
+)
+foreach ($name in $fateDts) {
+    Get-File ('https://fate-suite.ffmpeg.org/dts/' + $name) (Join-Path $dst ('dts\' + ($name -split '/')[-1]))
+}
+
 # Source-of-truth manifest: the URL actually used and SHA-256 of the bytes.
 # Pre-existing files already in the corpus get their URL from the lists above,
 # so the manifest stays correct even when nothing needed downloading.
@@ -106,7 +134,7 @@ $script:sources[(Join-Path $dst 'wav\format-0x20-laughpcm.wav')] = 'https://samp
 $script:sources[(Join-Path $dst 'heic\example.heic')] = 'https://raw.githubusercontent.com/strukturag/libheif/master/examples/example.heic'
 
 $manifest = @('# Corpus manifest: path<TAB>source URL<TAB>SHA-256')
-foreach ($dir in @('heic', 'aac', 'wav', 'mp3')) {
+foreach ($dir in @('heic', 'aac', 'wav', 'mp3', 'dts')) {
     Get-ChildItem (Join-Path $dst $dir) -File -ErrorAction SilentlyContinue | ForEach-Object {
         $url = $script:sources[$_.FullName]
         if (-not $url) { $url = 'https://github.com/strukturag/libheif/tree/master/tests/data' }
@@ -120,4 +148,5 @@ $heic = (Get-ChildItem (Join-Path $dst 'heic') -File -ErrorAction SilentlyContin
 $aac = (Get-ChildItem (Join-Path $dst 'aac') -File -ErrorAction SilentlyContinue | Measure-Object).Count
 $wav = (Get-ChildItem (Join-Path $dst 'wav') -File -ErrorAction SilentlyContinue | Measure-Object).Count
 $mp3 = (Get-ChildItem (Join-Path $dst 'mp3') -File -ErrorAction SilentlyContinue | Measure-Object).Count
-Write-Host "corpus ready: $heic heic, $aac aac, $wav wav, $mp3 mp3"
+$dts = (Get-ChildItem (Join-Path $dst 'dts') -File -ErrorAction SilentlyContinue | Measure-Object).Count
+Write-Host "corpus ready: $heic heic, $aac aac, $wav wav, $mp3 mp3, $dts dts"

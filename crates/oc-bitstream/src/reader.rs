@@ -106,6 +106,20 @@ impl<'a> BitReader<'a> {
         Ok(value as u32)
     }
 
+    /// The next 32 bits without consuming them, padded with zeros past the
+    /// end of the data. For table-driven code readers, which `skip` the
+    /// length they find.
+    #[inline]
+    pub fn peek32(&self) -> u32 {
+        let tail = self.data.get(self.bit_pos >> 3..).unwrap_or(&[]);
+        let mut bytes = [0u8; 8];
+        match tail.get(..8) {
+            Some(full) => bytes.copy_from_slice(full),
+            None => bytes[..tail.len()].copy_from_slice(tail),
+        }
+        ((u64::from_be_bytes(bytes) << (self.bit_pos & 7)) >> 32) as u32
+    }
+
     /// `u(n)` for n up to 64.
     pub fn u64(&mut self, n: u32) -> Result<u64> {
         if n > 64 || self.bits_left() < n as usize {
@@ -177,6 +191,22 @@ mod tests {
                 assert_eq!(fast.bit_pos(), slow.bit_pos());
             }
         }
+    }
+
+    #[test]
+    fn peeking_pads_with_zeros_and_consumes_nothing() {
+        let data: Vec<u8> = (0..9u32).map(|k| (k * 151 + 37) as u8).collect();
+        for pos in 0..=data.len() * 8 {
+            let mut r = BitReader::new(&data);
+            r.set_bit_pos(pos);
+            let left = r.bits_left().min(32) as u32;
+            let want = r.clone().u(left).unwrap() as u64;
+            assert_eq!(r.peek32() as u64, want << (32 - left), "pos {pos}");
+            assert_eq!(r.bit_pos(), pos);
+        }
+        let mut r = BitReader::new(&data);
+        r.set_bit_pos(1000);
+        assert_eq!(r.peek32(), 0);
     }
 
     #[test]
