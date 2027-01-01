@@ -1,5 +1,6 @@
 //! ocprobe: dissects MP4, Matroska, AVI, HEIF and MPEG-TS files, including
-//! HEVC parameter sets and the NAL stream.
+//! HEVC parameter sets and the NAL stream, and lists the frame headers of a
+//! JPEG still or a Motion JPEG stream.
 
 use std::collections::BTreeMap;
 use std::env;
@@ -225,6 +226,107 @@ fn probe_mpeg_audio(path: &str) -> std::io::Result<()> {
     Ok(())
 }
 
+/// One line on a frame header: what `ocmjpegdecode` would make of it.
+fn jpeg_layout(info: &oc_mjpeg::Info) -> String {
+    let sampling: Vec<String> = info.sampling.iter().map(|(h, v)| format!("{h}x{v}")).collect();
+    format!(
+        "{}x{}, {}-bit, {} component(s) sampling {}",
+        info.width,
+        info.height,
+        info.precision,
+        info.sampling.len(),
+        sampling.join(" ")
+    )
+}
+
+/// A JPEG still, or a stream of concatenated frames: what each frame
+/// header says. The sample data is not decoded, so a damaged scan does not
+/// change the listing; a frame this decoder refuses is listed with the
+/// reason.
+fn probe_jpeg(data: &[u8], path: &str) -> std::io::Result<()> {
+    println!("=== FILE ===");
+    field("path", path);
+    field("size", &format!("{} ({} bytes)", human(data.len() as u64), data.len()));
+    println!();
+    println!("=== JPEG STREAM ===");
+    let units = oc_mjpeg::split_frames(data);
+    let mut tables_only = 0usize;
+    let mut first: Option<oc_mjpeg::Info> = None;
+    let mut previous: Option<String> = None;
+    let mut notes: Vec<String> = Vec::new();
+    for (index, frame) in units.iter().enumerate() {
+        match oc_mjpeg::probe(frame) {
+            Ok(info) => {
+                let layout = jpeg_layout(&info);
+                if first.is_none() {
+                    first = Some(info);
+                } else if previous.as_deref() != Some(&layout) {
+                    notes.push(format!("frame {index}: {layout}"));
+                }
+                previous = Some(layout);
+            }
+            // A segment that states tables and no frame (T.81 B.2.5).
+            Err(oc_mjpeg::Error::Malformed("data ends before a frame header")) => tables_only += 1,
+            Err(error) => notes.push(format!("frame {index}: {error}")),
+        }
+    }
+    field("frames", &(units.len() - tables_only).to_string());
+    if tables_only > 0 {
+        field("table-only segments", &tables_only.to_string());
+    }
+        if let Some(info) = first {
+            field(
+                "process",
+                match info.process {
+                    oc_mjpeg::Process::Baseline => "baseline sequential DCT, Huffman coded (SOF0)",
+                    oc_mjpeg::Process::ExtendedSequential => "extended sequential DCT, Huffman coded (SOF1)",
+                },
+            );
+            field("resolution", &format!("{}x{}", info.width, info.height));
+            field("precision", &format!("{} bits", info.precision));
+            let sampling: Vec<String> = info.sampling.iter().map(|(h, v)| format!("{h}x{v}")).collect();
+            field("components", &format!("{}, sampling {}", info.sampling.len(), sampling.join(" ")));
+        if info.restart_interval == 0 {
+            field("restart interval", "none");
+        } else {
+            field("restart interval", &format!("{} MCUs", info.restart_interval));
+        }
+        if let Some(jfif) = info.jfif {
+            let units = match jfif.units {
+                0 => "aspect ratio",
+                1 => "dots per inch",
+                _ => "dots per cm",
+            };
+            field("JFIF", &format!("{}.{}, {} {}x{}", jfif.version.0, jfif.version.1, units, jfif.x_density, jfif.y_density));
+        }
+        if let Some(avi1) = info.avi1 {
+            let field_of = match avi1.field {
+                oc_mjpeg::Field::Frame => "frame",
+                oc_mjpeg::Field::Odd => "odd field",
+                oc_mjpeg::Field::Even => "even field",
+            };
+            let mut text = format!("{field_of}, {}", if avi1.flipped { "bottom row first" } else { "top row first" });
+            if let Some((size, unpadded)) = avi1.field_size {
+                text.push_str(&format!(", {size} bytes ({unpadded} without padding)"));
+            }
+            field("AVI1", &text);
+        }
+        if let Some(transform) = info.adobe_transform {
+            let colour = match transform {
+                0 => "RGB",
+                1 => "YCbCr",
+                2 => "YCCK",
+                _ => "unknown",
+            };
+            field("Adobe", &format!("transform {transform} ({colour})"));
+        }
+    }
+    for note in &notes {
+        println!("  {note}");
+    }
+    Ok(())
+}
+
 fn probe_ogg(path: &str) -> std::io::Result<()> {
     let data = std::fs::read(path)?;
     println!("=== FILE ===");
@@ -388,13 +490,15 @@ fn probe(path: &str, scan_limit: usize) -> std::io::Result<()> {
         }
     }
     // A raw MPEG audio stream (Layer I, II or III) has no container: look
-    // for a frame header before giving up on the MP4 reader.
-    {
-        let data = std::fs::read(path)?;
-        let start = oc_mp3::skip_id3v2(&data);
-        if oc_mp3::next_frame(&data, start).is_some() {
-            return probe_mpeg_audio(path);
-        }
+    // for a frame header before giving up on the MP4 reader. Neither has a
+    // JPEG still or a Motion JPEG stream of concatenated frames.
+    let data = std::fs::read(path)?;
+    let start = oc_mp3::skip_id3v2(&data);
+    if oc_mp3::next_frame(&data, start).is_some() {
+        return probe_mpeg_audio(path);
+    }
+    if oc_mjpeg::frame_start(&data).is_some() {
+        return probe_jpeg(&data, path);
     }
     let movie = oc_mp4::open(path)?;
     println!("=== FILE ===");
@@ -854,7 +958,7 @@ fn hdr_like(sps: &Sps) -> bool {
 }
 
 fn print_usage() {
-    println!("usage: ocprobe <file.mp4|file.mkv|file.avi|file.ts|file.heif|file.ogg> [--scan N]");
+    println!("usage: ocprobe <file.mp4|file.mkv|file.avi|file.ts|file.heif|file.ogg|file.mjpeg> [--scan N]");
 }
 
 fn probe_avi(path: &str) -> std::io::Result<()> {
