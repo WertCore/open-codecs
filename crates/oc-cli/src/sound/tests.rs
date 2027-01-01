@@ -1,0 +1,428 @@
+use std::io::Cursor;
+use std::path::PathBuf;
+
+use super::packets::Place;
+use super::*;
+
+const COOKIE: [u8; 24] = [
+    0, 0, 16, 0, 0, 16, 40, 10, 14, 1, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xac, 0x44,
+];
+
+/// A packet of two samples as they are: 258 and -2.
+fn packet() -> Vec<u8> {
+    let mut bits = oc_bitstream::BitWriter::new();
+    for (value, n) in [
+        (0, 19),
+        (0b1001, 4),
+        (2, 32),
+        (258, 16),
+        (0xfffe, 16),
+        (7, 3),
+    ] {
+        bits.u(value, n);
+    }
+    bits.into_bytes()
+}
+
+fn words(words: &[u32]) -> Vec<u8> {
+    words.iter().flat_map(|w| w.to_be_bytes()).collect()
+}
+
+fn open_bytes(file: &[u8]) -> Result<Option<Track>, String> {
+    open(Box::new(Cursor::new(file.to_vec())))
+}
+
+fn caf_chunk(name: &[u8; 4], body: &[u8]) -> Vec<u8> {
+    [name, &(body.len() as u64).to_be_bytes()[..], body].concat()
+}
+
+/// A CAF file of this format with chunks before its audio data.
+fn caf(format: &[u8; 4], numbers: [u32; 5], chunks: &[Vec<u8>], data: &[u8]) -> Vec<u8> {
+    let mut desc = 44100f64.to_be_bytes().to_vec();
+    desc.extend(format);
+    desc.extend(words(&numbers));
+    let data = caf_chunk(b"data", &[&[0; 4], data].concat());
+    let desc = caf_chunk(b"desc", &desc);
+    [&b"caff\0\x01\0\0"[..], &desc, &chunks.concat(), &data].concat()
+}
+
+/// ALAC packets in a CAF file whose list says `frames` valid ones.
+fn alac(packets: &[&[u8]], frames: u64, priming: u32) -> Vec<u8> {
+    let mut table = (packets.len() as u64).to_be_bytes().to_vec();
+    table.extend(frames.to_be_bytes());
+    table.extend(words(&[priming, 0]));
+    table.extend(packets.iter().map(|packet| packet.len() as u8));
+    let chunks = [caf_chunk(b"kuki", &COOKIE), caf_chunk(b"pakt", &table)];
+    caf(b"alac", [1, 0, 2, 1, 0], &chunks, &packets.concat())
+}
+
+fn path(name: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("oc_sound_{}_{name}", std::process::id()))
+}
+
+/// What becomes of a file: the result, and the file written if there is one.
+fn convert(name: &str, file: &[u8], raw: bool) -> (Result<Played, String>, Option<Vec<u8>>) {
+    let path = path(name);
+    let _ = std::fs::remove_file(&path);
+    let result = open_bytes(file).and_then(|track| {
+        let mut track = track.ok_or("not decoded packet by packet")?;
+        track.write(&path, raw)
+    });
+    let written = std::fs::read(&path).ok();
+    let _ = std::fs::remove_file(&path);
+    (result, written)
+}
+
+/// The samples of a 16-bit mono file.
+fn samples(file: &[u8]) -> Vec<i16> {
+    let pairs = file[44..].chunks_exact(2);
+    pairs
+        .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
+        .collect()
+}
+
+#[test]
+fn writes_whole_files() {
+    let packet = packet();
+    let file = alac(&[packet.as_slice(); 3], 5, 1);
+    let (played, written) = convert("whole", &file, false);
+    let played = played.unwrap();
+    assert!(played.is_whole());
+    assert_eq!((played.frames, played.good), (5, 3));
+    let written = written.unwrap();
+    assert_eq!(samples(&written), [-2, 258, -2, 258, -2]);
+    let wav = oc_wav::Wav::parse(&written).unwrap();
+    assert_eq!((wav.sample_rate, wav.frames()), (44100, 5));
+
+    let (played, written) = convert("raw", &alac(&[packet.as_slice(); 3], 2, 0), true);
+    assert_eq!(played.unwrap().frames, 2);
+    let floats = [258.0f32 / 32768.0, -2.0 / 32768.0].map(f32::to_le_bytes);
+    assert_eq!(written.unwrap(), floats.concat());
+
+    let (played, written) = convert("empty", &alac(&[], 0, 0), false);
+    assert_eq!(played.unwrap().frames, 0);
+    assert_eq!(oc_wav::Wav::parse(&written.unwrap()).unwrap().frames(), 0);
+}
+
+#[test]
+fn a_damaged_packet_is_silence_of_its_length() {
+    let good = packet();
+    let bad = &good[..good.len() - 2];
+    let file = alac(&[&good, bad, &good, bad, &good], 10, 0);
+    let (played, written) = convert("damaged", &file, false);
+    let played = played.unwrap();
+    assert_eq!(
+        samples(&written.unwrap()),
+        [258, -2, 0, 0, 258, -2, 0, 0, 258, -2]
+    );
+    assert_eq!((played.frames, played.good, played.damaged), (10, 3, 2));
+    assert!(!played.is_whole() && played.first_error.unwrap().starts_with("packet 1: "));
+    // Also at the start, where nothing is known of the others yet.
+    let (played, written) = convert("first", &alac(&[bad, &good], 4, 0), false);
+    assert_eq!(samples(&written.unwrap()), [0, 0, 258, -2]);
+    assert_eq!(played.unwrap().damaged, 1);
+}
+
+#[test]
+fn nothing_is_written_of_what_is_no_sound() {
+    let good = packet();
+    let bad = &good[..good.len() - 2];
+    for raw in [false, true] {
+        // All of them, and far more than there are good ones.
+        let all = alac(&[bad; 3], 6, 0);
+        let mut most = vec![bad; 300];
+        most[7] = &good;
+        for file in [all, alac(&most, 600, 0)] {
+            let (played, written) = convert("none", &file, raw);
+            assert!(played.unwrap_err().contains("cannot be decoded"));
+            assert!(written.is_none());
+        }
+    }
+    // Packets of no bytes do not become hours of silence.
+    let empty: Vec<&[u8]> = vec![&[]; 1_000_000];
+    let (played, written) = convert("no_bytes", &alac(&empty, u64::MAX, 0), true);
+    assert!(played.is_err() && written.is_none());
+}
+
+#[test]
+fn of_a_file_that_was_cut_off_the_whole_packets_are_played() {
+    let packet = packet();
+    let file = alac(&[packet.as_slice(); 4], 8, 0);
+    for (cut, packets) in [(1, 3), (packet.len(), 3), (packet.len() + 1, 2)] {
+        let (played, written) = convert("cut", &file[..file.len() - cut], false);
+        let played = played.unwrap();
+        assert_eq!((played.frames, played.missing), (2 * packets, 4 - packets));
+        assert!(!played.is_whole());
+        assert_eq!(samples(&written.unwrap()).len() as u64, 2 * packets);
+    }
+}
+
+#[test]
+fn packets_without_a_list_are_found_by_decoding_them() {
+    let packet = packet();
+    let chunks = [caf_chunk(b"kuki", &COOKIE)];
+    let count = 50_000;
+    let mut file = caf(b"alac", [1, 0, 2, 1, 0], &chunks, &packet.repeat(count));
+    // As a recorder leaves it: the size of the data is not known, either.
+    let size = file.windows(4).position(|w| w == b"data").unwrap() + 4;
+    file[size..size + 8].fill(0xFF);
+    let (played, written) = convert("no_list", &file, false);
+    let played = played.unwrap();
+    assert_eq!((played.good, played.left_out), (count as u64, true));
+    assert!(samples(&written.unwrap())
+        .chunks(2)
+        .all(|pair| pair == [258, -2]));
+    // Damage is the end: nobody knows where the next one starts.
+    let middle = file.len() - 10 * packet.len();
+    file[middle..middle + 3].fill(0xFF);
+    let (played, _) = convert("no_list_damaged", &file, false);
+    let played = played.unwrap();
+    assert_eq!((played.good, played.left_out), (count as u64 - 10, true));
+    assert!(played.first_error.is_some());
+}
+
+#[test]
+fn samples_of_caf_files_in_the_order_of_wave_files() {
+    // C L R LFE Ls Rs of 24 bits, big and little endian.
+    let layout = caf_chunk(b"chan", &words(&[124 << 16 | 6, 0, 0]));
+    let frame = |little: bool| -> Vec<u8> {
+        let order = |value: i32| match little {
+            true => value.to_le_bytes()[..3].to_vec(),
+            false => value.to_be_bytes()[1..].to_vec(),
+        };
+        [3, 1, -2, 5, 6, 0x123456]
+            .into_iter()
+            .flat_map(order)
+            .collect()
+    };
+    for little in [false, true] {
+        let numbers = [if little { 2 } else { 0 }, 18, 1, 6, 24];
+        let file = caf(
+            b"lpcm",
+            numbers,
+            &[layout.clone()],
+            &frame(little).repeat(9000),
+        );
+        let (played, written) = convert("lpcm", &file, false);
+        assert_eq!(played.unwrap().frames, 9000);
+        let written = written.unwrap();
+        // WAVE_FORMAT_EXTENSIBLE with the mask of 5.1.
+        assert_eq!(written[40..44], 0x3fu32.to_le_bytes());
+        let first: Vec<i32> = written[68..86]
+            .chunks_exact(3)
+            .map(|b| i32::from_le_bytes([0, b[0], b[1], b[2]]) >> 8)
+            .collect();
+        assert_eq!(first, [1, -2, 3, 0x123456, 5, 6]);
+        assert_eq!(written.len(), 68 + 18 * 9000);
+    }
+    // Floats, whose WAVE file has 16 bits.
+    let data: Vec<u8> = [0.5f32, -0.25]
+        .iter()
+        .flat_map(|s| s.to_be_bytes())
+        .collect();
+    let (_, written) = convert("float", &caf(b"lpcm", [1, 4, 1, 1, 32], &[], &data), true);
+    assert_eq!(
+        written.unwrap(),
+        [0.5f32, -0.25].map(f32::to_le_bytes).concat()
+    );
+    let file = caf(b"lpcm", [0, 4, 1, 1, 20], &[], &[0; 4]);
+    assert!(open_bytes(&file)
+        .err()
+        .unwrap()
+        .contains("samples of 20 bits in 4 bytes"));
+    let file = caf(b"ima4", [0, 34, 64, 1, 0], &[], &[0; 34]);
+    assert!(open_bytes(&file)
+        .err()
+        .unwrap()
+        .contains("CAF audio format ima4"));
+}
+
+#[test]
+fn adts_frames_behind_junk_and_tags() {
+    // A frame of silence: one channel without any band, and the end.
+    let payload = [0u8, 0, 0, 7];
+    let length = payload.len() + 7;
+    let header = [
+        0xFF,
+        0xF1,
+        0x50,
+        0x40,
+        (length >> 3) as u8,
+        (length << 5) as u8 | 0x1F,
+        0xFC,
+    ];
+    let frame = [&header[..], &payload].concat();
+    let plays = |file: &[u8]| {
+        let played = convert("adts", file, false).0.unwrap();
+        assert_eq!((played.frames, played.damaged), (1024 * played.good, 0));
+        (played.good, played.missing, played.left_out)
+    };
+    let whole = frame.repeat(20);
+    assert_eq!(plays(&whole), (20, 0, false));
+    let id3 = [&b"ID3\x04\0\0\0\0\0\x05"[..], &[0xFF; 5], &whole].concat();
+    assert_eq!(plays(&id3), (20, 0, false));
+    let tagged = [&whole[..], b"TAG", &[0xFF; 125]].concat();
+    assert_eq!(plays(&tagged), (20, 0, false));
+    assert_eq!(plays(&whole[..whole.len() - 1]), (19, 1, false));
+    let junk = [&whole[..], &[0xFF, 0xFF, 0, 9], &whole].concat();
+    assert_eq!(plays(&junk), (40, 0, true));
+}
+
+#[test]
+fn audio_that_is_too_long_fails_before_it_is_written() {
+    let format = Format {
+        channels: 1,
+        sample_rate: 44100,
+        bits: Some(16),
+        mask: 4,
+    };
+    let path = path("too_long");
+    let mut writer = Writer::new(&path, format, false);
+    writer.written = u32::MAX as u64 - 45;
+    assert!(writer.integers(&[0; 4]).is_ok());
+    assert!(writer.integers(&[0; 4]).unwrap_err().contains("too long"));
+    drop(writer);
+    assert!(!path.exists());
+    for bits in [Some(24), None] {
+        let mut writer = Writer::new(&path, Format { bits, ..format }, true);
+        writer.written = u64::MAX - 20;
+        assert!(writer.has_room_for(5).is_ok());
+        assert!(writer.floats(&[0.0; 6]).unwrap_err().contains("too long"));
+        assert!(!path.exists());
+    }
+
+    // A declared length that has room in the packets, but not in a file.
+    let packet = packet();
+    let places = vec![
+        Place {
+            offset: 0,
+            size: packet.len() as u32,
+            frames: 4096
+        };
+        600_000
+    ];
+    let mut track = open_bytes(&alac(&[&packet], 1 << 31, 0)).unwrap().unwrap();
+    track.packets = Packets::of_places(Box::new(Cursor::new(packet)), places);
+    assert!(track.write(&path, false).unwrap_err().contains("too long"));
+    assert!(!path.exists());
+}
+
+#[test]
+fn there_are_no_more_samples_than_packets_have_room_for() {
+    let packet = packet();
+    let most = |frames| {
+        let file = alac(&[packet.as_slice(); 3], frames, 0);
+        open_bytes(&file).unwrap().unwrap().most_frames()
+    };
+    assert_eq!(most(u64::MAX), 3 * 4096);
+    assert_eq!(most(5), 5);
+}
+
+fn atom(name: &[u8; 4], body: &[u8]) -> Vec<u8> {
+    [&(body.len() as u32 + 8).to_be_bytes()[..], name, body].concat()
+}
+
+/// An MP4 file with one packet and a chunk for each of these offsets.
+fn mp4(chunks: &[u32]) -> Vec<u8> {
+    let packet = packet();
+    let count = chunks.len() as u32;
+    let sizes = words(&vec![packet.len() as u32; chunks.len()]);
+    let mut entry = [&[0; 6][..], &[0, 1], &[0; 8], &[0, 1, 0, 16], &[0; 8]].concat();
+    entry.extend(atom(b"alac", &[&[0; 4], &COOKIE[..]].concat()));
+    let stbl = [
+        atom(b"stsd", &[words(&[0, 1]), atom(b"alac", &entry)].concat()),
+        atom(b"stts", &words(&[0, 1, count, 2])),
+        atom(b"stsz", &[words(&[0, 0, count]), sizes].concat()),
+        atom(b"stco", &[words(&[0, count]), words(chunks)].concat()),
+        atom(b"stsc", &words(&[0, 1, 1, 1, 1])),
+    ];
+    let mdia = [
+        atom(b"mdhd", &words(&[0, 0, 0, 44100, count * 2, 0])),
+        atom(b"hdlr", &[&[0; 8][..], b"soun", &[0; 12]].concat()),
+        atom(b"minf", &atom(b"stbl", &stbl.concat())),
+    ];
+    let trak = atom(b"trak", &atom(b"mdia", &mdia.concat()));
+    // The packet is at 24, behind `ftyp` and the header of `mdat`.
+    let ftyp = atom(b"ftyp", b"M4A \0\0\0\0");
+    [ftyp, atom(b"mdat", &packet), atom(b"moov", &trak)].concat()
+}
+
+#[test]
+fn samples_of_an_mp4_track_are_no_larger_than_the_file() {
+    let (played, written) = convert("mp4", &mp4(&[24]), false);
+    assert_eq!(played.unwrap().frames, 2);
+    assert_eq!(samples(&written.unwrap()), [258, -2]);
+    // Chunks may share data as long as that stays within the size.
+    let (played, _) = convert("mp4_shared", &mp4(&[24; 4]), false);
+    assert_eq!(played.unwrap().frames, 8);
+    let error = open_bytes(&mp4(&[24; 300])).err().unwrap();
+    assert!(error.contains("larger than the file"), "{error}");
+    // One that is not in the file is silence between others, and missing after
+    // them.
+    let (played, written) = convert("mp4_gap", &mp4(&[24, 900_000, 24]), false);
+    assert_eq!(played.unwrap().damaged, 1);
+    assert_eq!(samples(&written.unwrap()), [258, -2, 0, 0, 258, -2]);
+    let (played, _) = convert("mp4_end", &mp4(&[24, 24, 900_000]), false);
+    let played = played.unwrap();
+    assert_eq!((played.frames, played.missing, played.damaged), (4, 1, 0));
+}
+
+#[test]
+fn matroska_packets() {
+    let packet = packet();
+    let tracks = [oc_mkv::mux::MuxTrack {
+        number: 1,
+        kind: oc_mkv::TrackKind::Audio,
+        codec_id: "A_ALAC",
+        codec_private: &COOKIE,
+        width: 0,
+        height: 0,
+        sample_rate: 44100.0,
+        channels: 1,
+        bit_depth: 16,
+        default_duration_ns: 0,
+    }];
+    let sample = |pts_ns| oc_mkv::mux::MuxSample {
+        track_number: 1,
+        pts_ns,
+        data: &packet,
+        keyframe: true,
+    };
+    let file = oc_mkv::mux::mux(&tracks, &[sample(0), sample(1_000_000)]);
+    let (played, written) = convert("mkv", &file, false);
+    assert!(played.unwrap().is_whole());
+    assert_eq!(samples(&written.unwrap()), [258, -2, 258, -2]);
+    let (played, _) = convert("mkv_cut", &file[..file.len() - 40], false);
+    assert!(!played.unwrap().is_whole());
+}
+
+#[test]
+fn edits_cut_only_what_they_can_tell_apart() {
+    let edit = |media_time, segment_duration| oc_mp4::Edit {
+        segment_duration,
+        media_time,
+        ..Default::default()
+    };
+    let pause = edit(-1, 100);
+    let track = |scale: u32, start, duration| oc_mp4::Track {
+        timescale: scale,
+        stts: vec![(188, 4096 * scale / 48000)],
+        edit_list: vec![pause, edit(start, duration)],
+        ..Default::default()
+    };
+    let presented = track::presented;
+    let check = |start, duration, ticks| presented(&track(48000, start, duration), ticks, 48000);
+    // 770048 samples; the movie counts 80 of them at a time.
+    assert_eq!(check(0, 9600, 600), (0, Some(768000)));
+    assert_eq!(check(0, 9625, 600), (0, Some(770048)));
+    assert_eq!(check(0, 9626, 600), (0, Some(770048)));
+    assert_eq!(check(100, 0, 600), (100, Some(769948)));
+    assert_eq!(check(1024, 5000, 48000), (1024, Some(5000)));
+    assert_eq!(check(0, 770047, 48000), (0, Some(770047)));
+    assert_eq!(check(i64::MAX, 5000, 48000), (770048, Some(0)));
+    assert_eq!(check(0, u64::MAX, 1), (0, Some(770048)));
+    // A track that does not count in samples does not know its last one.
+    assert_eq!(presented(&track(48000, 0, 0), 600, 96000).1, None);
+    let coarse = presented(&track(24000, 50, 9600), 600, 48000);
+    assert_eq!(coarse, (100, Some(768000)));
+}

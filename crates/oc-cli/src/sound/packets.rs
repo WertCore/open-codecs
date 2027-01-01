@@ -1,0 +1,247 @@
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
+
+pub use oc_mkv::Source;
+
+/// Where a packet is, and its samples per channel, or 0 if nobody says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Place {
+    pub offset: u64,
+    pub size: u32,
+    pub frames: u32,
+}
+
+/// The packets of a track, one after the other.
+pub struct Packets {
+    source: BufReader<Box<dyn Source>>,
+    /// Where `source` is.
+    at: u64,
+    kind: Kind,
+    /// See [`super::Played`].
+    pub missing: u64,
+    pub left_out: bool,
+}
+
+enum Kind {
+    Places(std::vec::IntoIter<Place>),
+    /// Pieces of one size and one length from here on, and how many bytes.
+    Pieces {
+        place: Place,
+        left: u64,
+    },
+    /// AAC frames in a row with a header each, up to the end.
+    Adts {
+        end: u64,
+    },
+    /// ALAC packets in a row up to the end, without a list: the decoder finds out
+    /// where each one ends, and says so with [`Packets::back`].
+    /// `size` is what is read at once.
+    InARow {
+        end: u64,
+        size: u64,
+    },
+}
+
+/// The largest ALAC packet: eight channels of 4096 samples as they are, and the
+/// headers.
+const LARGEST_ALAC: u64 = 8 * 4 * 4096 + 1024;
+/// What is read at first of a packet whose size nobody knows.
+const FIRST_GUESS: u64 = 512;
+
+impl Packets {
+    fn new(source: Box<dyn Source>, kind: Kind) -> Packets {
+        Packets {
+            source: BufReader::with_capacity(64 << 10, source),
+            // Nowhere, so that the first read goes to its place.
+            at: u64::MAX,
+            kind,
+            missing: 0,
+            left_out: false,
+        }
+    }
+
+    pub fn of_places(source: Box<dyn Source>, places: Vec<Place>) -> Packets {
+        Packets::new(source, Kind::Places(places.into_iter()))
+    }
+
+    /// The bytes from `offset` in pieces. The last one can be shorter.
+    pub fn in_pieces(source: Box<dyn Source>, place: Place, length: u64) -> Packets {
+        let left = length;
+        Packets::new(source, Kind::Pieces { place, left })
+    }
+
+    pub fn of_adts(source: Box<dyn Source>, start: u64, end: u64) -> io::Result<Packets> {
+        let mut packets = Packets::new(source, Kind::Adts { end });
+        packets.go_to(start)?;
+        Ok(packets)
+    }
+
+    pub fn in_a_row(source: Box<dyn Source>, start: u64, end: u64) -> io::Result<Packets> {
+        let mut packets = Packets::new(
+            source,
+            Kind::InARow {
+                end,
+                size: FIRST_GUESS,
+            },
+        );
+        packets.go_to(start)?;
+        Ok(packets)
+    }
+
+    /// Lets the codec say how long packets are.
+    pub fn forget_lengths(&mut self) {
+        if let Kind::Places(places) = &mut self.kind {
+            let places = std::mem::take(places);
+            let places = places.map(|place| Place { frames: 0, ..place });
+            self.kind = Kind::Places(places.collect::<Vec<_>>().into_iter());
+        }
+    }
+
+    /// How many there are, if they are in a list, and the sum of their sizes.
+    pub fn totals(&self) -> Option<(u64, u64)> {
+        match &self.kind {
+            Kind::Places(places) => {
+                let places = places.as_slice();
+                let bytes = places.iter().map(|place| u64::from(place.size)).sum();
+                Some((places.len() as u64, bytes))
+            }
+            _ => None,
+        }
+    }
+
+    fn go_to(&mut self, offset: u64) -> io::Result<()> {
+        if offset != self.at {
+            // Forgets what is buffered only if the place is not in it.
+            match offset.checked_sub(self.at).map(i64::try_from) {
+                Some(Ok(ahead)) if self.at != u64::MAX => self.source.seek_relative(ahead)?,
+                _ => {
+                    self.source.seek(SeekFrom::Start(offset))?;
+                }
+            }
+            self.at = offset;
+        }
+        Ok(())
+    }
+
+    /// Reads up to `size` bytes; fewer are there only at the end of the file.
+    fn read(&mut self, size: u64, packet: &mut Vec<u8>) -> io::Result<()> {
+        packet.clear();
+        let source = &mut self.source;
+        self.at += source.take(size).read_to_end(packet)? as u64;
+        Ok(())
+    }
+
+    /// Puts the next packet into `packet`, and returns its length if that is
+    /// known, or nothing after the last one.
+    pub fn next(&mut self, packet: &mut Vec<u8>) -> Result<Option<Option<u32>>, String> {
+        self.advance(packet)
+            .map_err(|error| format!("reading: {error}"))
+    }
+
+    fn advance(&mut self, packet: &mut Vec<u8>) -> io::Result<Option<Option<u32>>> {
+        let (offset, size, frames) = match &mut self.kind {
+            Kind::Places(places) => match places.next() {
+                Some(place) => (place.offset, place.size.into(), place.frames),
+                None => return Ok(None),
+            },
+            Kind::Pieces { place, left } => {
+                let size = u64::from(place.size).min(*left);
+                if size == 0 {
+                    return Ok(None);
+                }
+                let offset = place.offset;
+                place.offset += size;
+                *left -= size;
+                (offset, size, place.frames)
+            }
+            Kind::InARow { end, size } => {
+                let size = (*size).min(end.saturating_sub(self.at));
+                if size == 0 {
+                    return Ok(None);
+                }
+                (self.at, size, 0)
+            }
+            Kind::Adts { end } => {
+                let end = *end;
+                return self.next_adts(end, packet);
+            }
+        };
+        self.go_to(offset)?;
+        self.read(size, packet)?;
+        Ok(Some((frames > 0).then_some(frames)))
+    }
+
+    /// Whether a damaged packet hides where the next one starts.
+    pub fn depend_on_decoding(&self) -> bool {
+        matches!(self.kind, Kind::InARow { .. })
+    }
+
+    /// Goes back to where the last packet of a row really ended.
+    pub fn back(&mut self, unused: usize) -> Result<(), String> {
+        if let Kind::InARow { end, size } = &mut self.kind {
+            // The next one is about as long.
+            let used = size.saturating_sub(unused as u64);
+            if self.at < *end {
+                *size = (2 * used).clamp(FIRST_GUESS, LARGEST_ALAC);
+            }
+        }
+        self.rewind(unused)
+    }
+
+    /// Goes back to the start of a packet of `read` bytes that was not all there,
+    /// to read more of it. False if there is no more.
+    pub fn read_more(&mut self, read: usize) -> Result<bool, String> {
+        let Kind::InARow { end, size } = &mut self.kind else {
+            return Ok(false);
+        };
+        if self.at >= *end || *size >= LARGEST_ALAC {
+            return Ok(false);
+        }
+        *size = (4 * *size).min(LARGEST_ALAC);
+        self.rewind(read).map(|()| true)
+    }
+
+    fn rewind(&mut self, bytes: usize) -> Result<(), String> {
+        let relative = self.source.seek_relative(-(bytes as i64));
+        self.at -= bytes as u64;
+        relative.map_err(|error| format!("reading: {error}"))
+    }
+
+    /// The next ADTS frame, header and all.
+    fn next_adts(&mut self, end: u64, packet: &mut Vec<u8>) -> io::Result<Option<Option<u32>>> {
+        let (mut skipped, mut cut) = (false, false);
+        while self.at < end {
+            // Only from where one starts: twelve ones (ISO/IEC 14496-3, 1.A.2).
+            let buffered = self.source.fill_buf()?;
+            if buffered.is_empty() {
+                break;
+            }
+            let found = buffered.iter().position(|&byte| byte == 0xFF);
+            let ahead = found.unwrap_or(buffered.len());
+            self.source.consume(ahead);
+            self.at += ahead as u64;
+            skipped |= ahead > 0;
+            if found.is_none() {
+                continue;
+            }
+            self.read(7.min(end - self.at), packet)?;
+            if let Ok(header) = oc_aac::parse_adts(packet) {
+                let rest = header.frame_length.saturating_sub(packet.len()) as u64;
+                if rest <= end - self.at {
+                    let source = &mut self.source;
+                    self.at += source.take(rest).read_to_end(packet)? as u64;
+                    self.left_out |= skipped;
+                    return Ok(Some(None));
+                }
+                // The last one, if none comes after all.
+                cut = true;
+            }
+            skipped = true;
+            let read = packet.len() as i64;
+            self.source.seek_relative(1 - read)?;
+            self.at -= read as u64 - 1;
+        }
+        self.missing += u64::from(cut);
+        self.left_out |= skipped && !cut;
+        Ok(None)
+    }
+}

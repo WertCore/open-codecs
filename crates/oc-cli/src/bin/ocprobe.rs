@@ -243,18 +243,19 @@ fn alac_fields(cookie: &[u8]) {
 }
 
 fn probe_caf(path: &str) -> std::io::Result<()> {
-    let data = std::fs::read(path)?;
-    let file = oc_caf::File::parse(&data)
+    let mut source = File::open(path)?;
+    let size = source.metadata()?.len();
+    let file = oc_caf::Index::open(&mut source)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
     println!("=== FILE ===");
     field("path", path);
-    field("size", &format!("{} ({} bytes)", human(data.len() as u64), data.len()));
+    field("size", &format!("{} ({} bytes)", human(size), size));
     println!();
     println!("=== CAF ===");
     let description = &file.description;
     field("codec", &fourcc(&description.format));
     if &description.format == b"alac" {
-        alac_fields(file.cookie);
+        alac_fields(&file.cookie);
     } else {
         field(
             "audio",
@@ -263,6 +264,12 @@ fn probe_caf(path: &str) -> std::io::Result<()> {
                 description.sample_rate, description.channels, description.bits_per_channel
             ),
         );
+    }
+    if let Some(layout) = &file.layout {
+        // Apple Lossless has its own order, whatever is said here.
+        let (number, channels) = (layout.tag >> 16, layout.tag & 0xffff);
+        let names = layout.names();
+        field("channel layout", &format!("{names} (tag {number}, {channels} ch)"));
     }
     field("packets", &file.packets.len().to_string());
     if let Some(frames) = file.frames {
@@ -278,7 +285,12 @@ fn probe_caf(path: &str) -> std::io::Result<()> {
             field("duration", &format!("{seconds:.3} s"));
         }
     }
-    field("audio bytes", &format!("{} ({})", file.data.len(), human(file.data.len() as u64)));
+    let length = file.data.1;
+    field("audio bytes", &format!("{} ({})", length, human(length)));
+    if file.cut || file.missing > 0 {
+        let missing = file.missing;
+        field("incomplete", &format!("the file was cut off, {missing} packets are missing"));
+    }
     Ok(())
 }
 
@@ -383,7 +395,7 @@ fn probe(path: &str, scan_limit: usize) -> std::io::Result<()> {
                 );
             }
             if let Some(colr) = &entry.colr {
-                field("colr", colr);
+                field("colr", &colr.to_string());
             }
             if let Some((hs, vs)) = entry.pasp {
                 field("pasp", &format!("{}:{}", hs, vs));

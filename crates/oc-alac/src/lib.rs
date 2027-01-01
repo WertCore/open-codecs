@@ -71,6 +71,7 @@ mod element {
     pub const DATA: u32 = 4;
     pub const PROGRAM: u32 = 5;
     pub const FILL: u32 = 6;
+    pub const END: u32 = 7;
 }
 
 /// Decodes the packets of one stream. They do not depend on each other, so a
@@ -115,10 +116,38 @@ impl Decoder {
         if result.is_err() {
             out.truncate(start);
         }
+        result.map(|(frames, _)| frames)
+    }
+
+    /// Decodes the packet at the start of `data`, which goes on with others, as a
+    /// file does whose list of packets is lost. Returns the samples per channel
+    /// and the bytes of the packet.
+    pub fn decode_next(&mut self, data: &[u8], out: &mut Vec<i32>) -> Result<(usize, usize)> {
+        let start = out.len();
+        let result = self.packet(data, out).and_then(|(frames, mut bits)| {
+            // After the last channel there can be padding, and has to be an end.
+            loop {
+                match bits.u(3)? {
+                    element::DATA => skip_data(&mut bits)?,
+                    element::FILL => skip_fill(&mut bits)?,
+                    element::END => break,
+                    _ => return Err(Error::Malformed("no end after the last channel")),
+                }
+            }
+            Ok((frames, bits.bit_pos().div_ceil(8)))
+        });
+        if result.is_err() {
+            out.truncate(start);
+        }
         result
     }
 
-    fn packet(&mut self, packet: &[u8], out: &mut Vec<i32>) -> Result<usize> {
+    /// Returns the samples per channel, and what follows the last one.
+    fn packet<'a>(
+        &mut self,
+        packet: &'a [u8],
+        out: &mut Vec<i32>,
+    ) -> Result<(usize, BitReader<'a>)> {
         let channels = self.config.channels;
         let places = self.config.places();
         let start = out.len();
@@ -187,7 +216,7 @@ impl Decoder {
             }
             done += width;
         }
-        Ok(frames)
+        Ok((frames, bits))
     }
 
     /// Samples of `width` bits as they are.

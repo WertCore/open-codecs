@@ -315,6 +315,11 @@ impl IndexedMovie {
         self.damaged
     }
 
+    /// What it reads from, for someone who knows the places.
+    pub fn into_source(self) -> Box<dyn Source> {
+        self.source
+    }
+
     /// Every sample, in the order of the file.
     pub fn places(&self) -> &[Place] {
         &self.places

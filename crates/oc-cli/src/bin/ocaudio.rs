@@ -1,11 +1,15 @@
-//! ocaudio: decode an AAC (ADTS, MP4, Matroska, AVI or MPEG-TS), MP3 (raw,
+//! ocaudio: decode an AAC (ADTS, MP4, Matroska, AVI or MPEG-TS), MP3 (raw, MP4,
 //! Matroska, AVI or MPEG-TS), Apple Lossless (MP4, QuickTime, Matroska or
-//! CAF), PCM AVI or WAVE file to WAVE or float PCM.
+//! CAF), PCM AVI or CAF, or WAVE file to WAVE or float PCM.
 //!
 //! The output is a canonical 16-bit PCM RIFF/WAVE file by default, except that
-//! Apple Lossless keeps its bit depth and every sample its exact value.  With
-//! `--raw` the interleaved `f32` samples are written little-endian instead,
-//! which is what the regression suite compares against FFmpeg.
+//! Apple Lossless and integers in CAF files keep their bit depth and every sample
+//! its exact value.  With `--raw` the interleaved `f32` samples are written
+//! little-endian instead, which is what the regression suite compares against
+//! FFmpeg.
+//!
+//! A damaged packet becomes silence of its length, and of a file that was cut off
+//! the whole packets are decoded.  Both are reported, and then the exit code is 3.
 
 use std::env;
 use std::fs;
@@ -13,6 +17,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use oc_aac::{AdtsReader, Decoder};
+use oc_cli::sound::Played;
 use oc_wav::{Format, Wav};
 
 fn usage() -> ExitCode {
@@ -33,6 +38,16 @@ fn main() -> ExitCode {
         }
     }
 
+    match convert(&args[0], &args[1], raw) {
+        Ok(Some(played)) if played.is_whole() => return ExitCode::SUCCESS,
+        Ok(Some(_)) => return ExitCode::from(3),
+        Ok(None) => {}
+        Err(error) => {
+            eprintln!("{}: {error}", args[0]);
+            return ExitCode::FAILURE;
+        }
+    }
+    // The others need the whole file.
     let data = match fs::read(&args[0]) {
         Ok(data) => data,
         Err(error) => {
@@ -40,30 +55,6 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    // Lossless audio does not go through the floats of the others.
-    match oc_cli::alac::find(&data).and_then(|track| match track {
-        Some(track) => track
-            .write(Path::new(&args[1]), raw)
-            .map(|frames| Some((track, frames))),
-        None => Ok(None),
-    }) {
-        Ok(Some((track, frames))) => {
-            eprintln!(
-                "{}: ALAC in {}, {} Hz, {} channel(s), {} bits, {frames} frames",
-                args[0],
-                track.container,
-                track.config.sample_rate,
-                track.config.channels,
-                track.config.bit_depth
-            );
-            return ExitCode::SUCCESS;
-        }
-        Ok(None) => {}
-        Err(error) => {
-            eprintln!("{}: {error}", args[0]);
-            return ExitCode::FAILURE;
-        }
-    }
     let wav = match decode(&data) {
         Ok(wav) => wav,
         Err(error) => {
@@ -96,14 +87,39 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// Converts a file of the formats that are decoded packet by packet. `None` is
+/// for all others.
+fn convert(input: &str, output: &str, raw: bool) -> Result<Option<Played>, String> {
+    let file = fs::File::open(input).map_err(|error| error.to_string())?;
+    let Some(mut track) = oc_cli::sound::open(Box::new(file))? else {
+        return Ok(None);
+    };
+    let played = track.write(Path::new(output), raw)?;
+    eprintln!(
+        "{input}: {} in {}, {} Hz, {} channel(s), {} frames",
+        track.codec.name(),
+        track.container,
+        track.sample_rate,
+        track.channels,
+        played.frames
+    );
+    if let Some(error) = &played.first_error {
+        let count = played.damaged;
+        eprintln!("{input}: {count} damaged packet(s) became silence, the first is {error}");
+    }
+    if played.missing > 0 {
+        let count = played.missing;
+        eprintln!("{input}: the file was cut off, {count} packet(s) are missing at the end");
+    }
+    if played.left_out {
+        eprintln!("{input}: a part of the file is damaged or missing and was left out");
+    }
+    Ok(Some(played))
+}
+
 fn decode(data: &[u8]) -> Result<Wav, String> {
-    if data.len() >= 12 && &data[0..4] == b"RIFF" {
-        if &data[8..12] == b"WAVE" {
-            return Wav::parse(data).map_err(|error| error.to_string());
-        }
-        if oc_avi::is_avi(data) {
-            return decode_avi(data);
-        }
+    if oc_avi::is_avi(data) {
+        return decode_avi(data);
     }
     if oc_mkv::is_mkv(data) {
         return decode_mkv(data);
@@ -116,7 +132,20 @@ fn decode(data: &[u8]) -> Result<Wav, String> {
     if oc_ts::is_ts(data) {
         return decode_ts(data);
     }
+    if oc_mp3::next_frame(data, oc_mp3::skip_id3v2(data)).is_some() {
+        return Ok(from_mpeg(oc_mp3::decode(data).map_err(|error| error.to_string())?));
+    }
     decode_adts(data)
+}
+
+/// The part of MPEG audio that is to be played.
+fn from_mpeg(pcm: oc_mp3::Pcm) -> Wav {
+    Wav {
+        channels: pcm.channels as u16,
+        sample_rate: pcm.sample_rate,
+        format: Format::F32,
+        samples: pcm.trimmed().to_vec(),
+    }
 }
 
 /// Decode an MPEG audio track (.mp3 / mp3  sample entry) of an MP4 file.
@@ -143,11 +172,9 @@ fn decode_mp4_mpeg_audio(data: &[u8], track: &oc_mp4::Track) -> Result<Wav, Stri
         samples: pcm.samples,
     })
 }
-/// Decode the AAC audio track of an MP4/M4A file.
-///
-/// The demuxer gives us sample offsets and sizes; the codec configuration
-/// comes from the `esds` descriptor rather than from an ADTS header, so the
-/// decoder is built once up front and every sample is fed to it directly.
+
+/// Decode the MPEG audio track of an MP4/M4A file.  AAC and Apple Lossless are
+/// decoded packet by packet instead.
 fn decode_mp4(data: &[u8]) -> Result<Wav, String> {
     let movie = oc_mp4::parse(data).map_err(|error| error.to_string())?;
     let track = movie
@@ -157,56 +184,11 @@ fn decode_mp4(data: &[u8]) -> Result<Wav, String> {
         .sample_entry
         .as_ref()
         .ok_or_else(|| "audio track has no sample entry".to_string())?;
+    // MPEG audio has entries of its own, or one for AAC that says so inside.
     if !entry.is_mpeg_audio() {
         return Err(format!("unsupported audio sample entry {}", entry.codec_name()));
     }
-    // An .mp3 / mp3  sample entry carries MPEG audio frames, not an AAC
-    // AudioSpecificConfig: route those to oc-mp3 instead of parsing esds as
-    // AAC.
-    if entry.fourcc == *b".mp3" || entry.fourcc == *b"mp3 " {
-        return decode_mp4_mpeg_audio(data, track);
-    }
-    let asc = entry
-        .audio_specific_config()
-        .ok_or_else(|| "audio sample entry has no AudioSpecificConfig".to_string())?;
-    let config = oc_aac::parse_audio_specific_config(asc).map_err(|e| e.to_string())?;
-    let mut decoder = Decoder::new(config).map_err(|error| error.to_string())?;
-
-    let mut samples: Vec<f32> = Vec::new();
-    let mut frames = 0usize;
-    for (offset, size) in track.sample_table() {
-        let start = offset as usize;
-        let end = start
-            .checked_add(size as usize)
-            .filter(|&end| end <= data.len())
-            .ok_or_else(|| format!("sample at {offset} runs past the end of the file"))?;
-        decoder
-            .decode_frame(&data[start..end], &mut samples)
-            .map_err(|error| format!("sample {frames}: {error}"))?;
-        frames += 1;
-    }
-    eprintln!(
-        "decoded {frames} MP4 sample(s) from {} track {}",
-        entry.codec_name(),
-        track.id
-    );
-
-    // An AAC encoder's priming samples sit in the first frames and are
-    // announced by a composition offset, so playback starts at that
-    // timestamp.  Dropping the same span here is what makes our output the
-    // same length as a player's; without it the file has a silent lead-in.
-    let start = track.first_pts() as usize * config.channels;
-    let presented = track.presented_duration() as usize * config.channels;
-    let start = start.min(samples.len());
-    let end = (start + presented).min(samples.len());
-    let trimmed = samples[start..end].to_vec();
-
-    Ok(Wav {
-        channels: config.channels as u16,
-        sample_rate: config.sample_rate,
-        format: Format::F32,
-        samples: trimmed,
-    })
+    decode_mp4_mpeg_audio(data, track)
 }
 
 fn decode_adts(data: &[u8]) -> Result<Wav, String> {
@@ -240,8 +222,7 @@ fn decode_adts(data: &[u8]) -> Result<Wav, String> {
         samples,
     })
 }
-/// Decode the audio track of a Matroska file (AAC from its
-/// AudioSpecificConfig CodecPrivate, or MP3 frames concatenated).
+/// Decode the MPEG audio track of a Matroska file (MP3 frames concatenated).
 fn decode_mkv(data: &[u8]) -> Result<Wav, String> {
     let movie = oc_mkv::Movie::open(data).map_err(|error| error.to_string())?;
     let track = movie
@@ -251,34 +232,6 @@ fn decode_mkv(data: &[u8]) -> Result<Wav, String> {
         .track_index(track.number)
         .ok_or_else(|| "audio track not in track list".to_string())?;
     match track.codec_id.as_str() {
-        "A_AAC" => {
-            let config = oc_aac::parse_audio_specific_config(track.codec_private)
-                .map_err(|error| error.to_string())?;
-            let mut decoder = Decoder::new(config).map_err(|error| error.to_string())?;
-            let mut samples: Vec<f32> = Vec::new();
-            let mut frames = 0usize;
-            for sample in movie.samples.iter().filter(|s| s.track == tix && !s.discardable) {
-                decoder
-                    .decode_frame(sample.data, &mut samples)
-                    .map_err(|error| format!("sample {frames}: {error}"))?;
-                frames += 1;
-            }
-            eprintln!("decoded {frames} Matroska AAC sample(s)");
-            // Matroska carries the encoder delay as CodecDelay (no
-            // composition offset like MP4): drop that many samples
-            // per channel from the front, as players do.
-            let delay = (track.codec_delay_ns as f64 * config.sample_rate as f64 / 1e9)
-                .round() as usize
-                * config.channels as usize;
-            let n = samples.len();
-            let samples = samples.into_iter().skip(delay.min(n)).collect();
-            Ok(Wav {
-                channels: config.channels as u16,
-                sample_rate: config.sample_rate,
-                format: Format::F32,
-                samples,
-            })
-        }
         "A_MPEG/L3" => {
             let mut joined: Vec<u8> = Vec::new();
             for sample in movie.samples.iter().filter(|s| s.track == tix && !s.discardable) {
