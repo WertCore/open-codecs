@@ -176,6 +176,10 @@ name = "oc-ogg"
 version = "0.1.0"
 
 [[package]]
+name = "oc-opus"
+version = "0.1.0"
+
+[[package]]
 name = "oc-prores"
 version = "0.1.0"
 

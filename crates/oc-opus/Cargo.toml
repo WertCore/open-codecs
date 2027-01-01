@@ -1,0 +1,13 @@
+[package]
+name = "oc-opus"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Dependency-free Opus decoder (RFC 6716, RFC 8251), written from the specification"
+
+[lib]
+name = "oc_opus"
+path = "src/lib.rs"
+
+[dependencies]
