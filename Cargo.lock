@@ -47,6 +47,7 @@ dependencies = [
  "oc-mp4",
  "oc-prores",
  "oc-ts",
+ "oc-vorbis",
  "oc-vvc",
  "oc-wav",
 ]
