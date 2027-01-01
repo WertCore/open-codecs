@@ -191,29 +191,26 @@ the README design notes alongside the earlier 7K table.
 
 ## Task 3 — Encoder
 
-In progress, in stages. Stage 1 landed (`crates/oc-hevc-enc`,
-`ochevcenc`): a CABAC encoder over the clause-9.3 tables, VPS/SPS/PPS
-and slice-header writers, and all-intra CU syntax (64x64 CTBs, implicit
-2Nx2N, MPM 0, forced TU32 splits) with every `cbf_* = 0`, so the
-reconstruction is pure intra prediction. FFmpeg, libde265 and our
-decoder all produce identical pixels for its streams. Stage 2 added
-residual coding: per TU the encoder runs the decoder's own intra
-prediction on its reconstruction picture, forward-transforms (exact
-f64 inverse of the decoder's two-pass map) and quantizes the residual,
-codes levels with the full residual syntax (last-sig prefix/suffix in
-spec order, coded-sub-block and significant flags, greater1/2, signs,
-Rice/Exp-Golomb levels), and rebuilds with the decoder's inverse
-transform. Stage 3 added MPM mode decision (best SAD over the CU) and
-TU splitting down to 8x8 by an SSE + lambda*nnz decision pass that
-applies the chosen path in stream order, including the mode-dependent
-angular scans for TU8/TU4 blocks. Verified bit-exact against FFmpeg
-and libde265 on gradient and Mandelbrot content (47.1 dB PSNR at QP20
-in 38.7 KB, 37.4 dB at QP32 in 18.4 KB, 3 frames 256x256; TU32-only
-was 45.2 dB/55.4 KB and 35.1 dB/23.9 KB) and by `tests/enc.ps1`.
-Stage 4 (inter) added P slices: `SequenceEncoder` writes an IDR frame followed by P frames predicted from the previous reconstruction (explicit short-term RPS in the slice header, POC counting in display order). Per 64x64 CU, hierarchical integer-pel motion estimation (coarse ±32 search at step 8, even-step refinement; MVs are even whole samples so chroma prediction is an exact copy) competes against the best intra MPM candidate by SAD; inter units code 2Nx2N with AMVP/MVD (single reference at POC-1, so no MV scaling) and the same TU split/residual machinery as intra (SPS inter transform depth raised to 3 to match). Verified bit-exact vs FFmpeg and our decoder on `tests/enc.ps1` (qp20/qp32/mp4/inter I,P,P checks) and a 20-frame Mandelbrot sequence at QP32 (90 KB, MAE 2.4 vs source, POC LSB wrap exercised).
-Stage 5 added fractional-pel prediction (separable QPEL/EPEL interpolation mirroring the decoder's `mc_plane`, quarter-sample ME refinement, chroma at eighth-sample fractions), merge/skip mode decision (spatial merge candidates with the decoder's redundancy rules, combined bi-predictive candidates, `CU_SKIP` contexts from neighbour flags, skip on all-zero residuals), and B slices in an I-B-B-P GOP (`SequenceEncoder` buffers two display frames between anchors and emits them as bi-predictive B slices once the next anchor is coded; `finish()` flushes trailing frames as chained P slices). B explicit units choose L0/L1/Bi per CU (`inter_pred_idc` syntax, per-list AMVP with POC-scaled candidates via `scale_mv`), merge lists carry combined candidates, and the SPS now declares reorder depth 2. MP4 output gained a signed (v1) ctts box (`write_hvc1_mp4_with_offsets`, offsets from unwrapped POCs) so reordered streams present correctly. Verified bit-exact vs FFmpeg and our decoder on `tests/enc.ps1` (11 checks incl. gop-annexb/gop-order/gop-types/gop-mp4 at 7 frames, wrap20, qp0, qp51) plus unit tests for fractional taps, a direct fractional-ME winner, true skip frames (decoder skip-flag assertions on identical-to-reconstruction frames) and order-discriminating GOP checks (own-vs-neighbour MAE). Still to do: CU/PU partitioning beyond 2Nx2N, rate control.
+**Done (issue #25).** `oc_hevc_enc::Encoder` and `ochevcenc` replace the first
+encoder of stages 1 to 6 (`SequenceEncoder`), which had one size of blocks, eight
+bits and a fixed quantiser; for the same PSNR it took about four times the bits and
+a hundred times the time. Weighted prediction now covers chroma and 10 bits, P and
+B slices, with a weight for each reference; blocks have every size and division;
+rates are controlled by quality, mean bit rate and receiver buffers.
+`docs/details.md` ("The HEVC encoder") has what it does, how it compares and how it
+was checked, and `tests/enc.ps1` compares FFmpeg with our decoder. Pieces that
+remain, by what they are likely to bring:
 
-Stage 6 added weighted prediction: the PPS signals `weighted_pred_flag`/`weighted_bipred_flag` (Config `weighted`, on by default; CLI `--no-weighted` to opt out, reproducing the pre-stage-6 streams byte-for-byte), and every P/B slice writes a `pred_weight_table` (only non-default entries flagged; chroma entries always default, delta 0). Per slice, a pre-pass collects luma (prediction, original) pairs at the 14-bit stage under per-CU motion estimates and fits gain/offset by least squares; every denominator 0..=7 whose signalled weight fits the spec se(v) range is scored with the exact weighted rounding and kept only when it improves SSE over identity by more than 10%, otherwise the table signals the denom-0 defaults and reconstructs exactly as the unweighted encoder did. P slices fit their single list; B slices fit one symmetric (weight, offset) applied to both lists, so single-list and bi-predictive CUs see the same effective gain/offset. Mode decision rescores inter/merge/bi candidates under the fitted table, and residuals/reconstruction use the weighted prediction the decoder forms. Verified bit-exact vs FFmpeg and our decoder on `tests/enc.ps1` (15 checks incl. a 7-frame fade-in at QP32: 17930 bytes weighted vs 18585 unweighted, MAE 1.285 vs 1.343; plus a libx265 weightp/weightb stream decoded differing-0 on every plane) and unit tests for default-weight identity at denoms 0..=7 (incl. negative offsets), synthetic gain recovery (single and bi), table round-tripping through the decoder parser, and 10-bit offset scaling. Cross-checking libx265 weighted streams also fixed latent decoder derivation bugs in `parse_pred_weight_table` (7.4.7.3): flagged weights are offsets from the default `(1<<denom)` (libx265 signals -65 at denom 7 for a 0.5 gain), chroma offsets subtract the signalled weight scaled by `1<<((bd-1)-chroma_denom)` and clip to the spec range, chroma denom clips to 0..7, table presence keys off ChromaArrayType (separate colour planes => 0), and out-of-range denoms/weights are rejected by name; derived offsets are scaled in the parser so single- and bi-predictive paths consume them consistently at 8- and 10-bit depth. Still to do: CU/PU partitioning beyond 2Nx2N, rate control.
+* **Pictures that overlap more.** Only the first picture of a group is coded
+  along with the group before. Letting a picture start once the rows that it
+  refers to are final (as `oc-threads` does for decoders) would use eight threads
+  better; they are worth about five now.
+* **Longer groups and open ones.** Sixteen pictures need `sps_max_dec_pic_buffering`
+  beyond 6 or an order of coding that parallelises less; keyframes are IDR
+  pictures, which costs the prediction across them.
+* **Mean rates of clips of a second or two** in one pass start from constants that
+  do not know noise; see `rate.rs`.
+* 4:2:2 and 4:4:4, 12 bits, tiles, scaling lists and HDR metadata messages.
 
 ## Task 3b — Windows integration surface
 

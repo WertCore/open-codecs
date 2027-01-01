@@ -50,7 +50,7 @@ These rules are non-negotiable for all current and future codecs.
 | Codec registry (`oc-media`, `oc-codecs`) | Working: platform-neutral `Codec`/`Decoder` traits and the list of shipped codecs; integrations and installers iterate it |
 | Media Foundation transform (`oc_mft.dll`) | Working: codec-agnostic `IMFTransform`, registered machine-wide by an elevated `install.ps1 -MediaFoundation`; verified bit exact through the transform and the MF source reader |
 | DirectShow filter (`oc_dshow.dll`) | Working: codec-agnostic, one class id per registry entry, bit exact on the 63 clip suite; per-user registration, no admin |
-| HEVC encoder | In progress: `oc-hevc-enc` (`ochevcenc`) — parameter sets, CABAC, MPM mode decision and coded residuals with TU splitting (32→16→8); **inter prediction** (`SequenceEncoder` I-B-B-P GOP: fractional-pel ME with QPEL/EPEL interpolation, merge/skip, AMVP/MVD with POC-scaled B-slice candidates, bi-predictive B slices, per-CU SAD mode decision) with Annex B or MP4 output (single-track `hvc1` muxer in `oc-mp4` with signed ctts for reordering); streams decode bit-identically in FFmpeg, libde265 and our decoder (47 dB PSNR at QP20 all-intra; `tests/enc.ps1` 15/15 incl. the 7-frame GOP, 20-frame POC wrap, QP0/QP51, a weighted fade sequence, and a libx265 weightp/weightb stream (flagged luma+chroma weights) decoded differing-0). **Weighted prediction** (per-slice luma gain/offset LSQ fit, denom 0..=7, P single-list and B symmetric both-lists tables, chroma defaults; identity fallback) is implemented; CU partitioning beyond 2Nx2N is next. `VideoEncoder` codes whole videos of any even size quickly, with 8 or 10 bits: rows of blocks on several threads (WPP), blocks of 16 and 32 with vectors of quarter samples, deblocking, and vector kernels for NEON and AVX2. A 4K picture takes about 120 ms of CPU time on an Apple M2, 18 to 22 ms on eight threads; files are about a quarter larger than those of x265 `ultrafast` at the same PSNR. `SpliceEncoder` codes pictures for a place in a stream that another encoder made, with its sequence parameter set and without loss (`cu_transquant_bypass_flag`), so that later pictures can still refer to them |
+| HEVC encoder | Working for 4:2:0 with 8 and 10 bits, even sizes from 2x2 to 8192x8192: `oc-hevc-enc` (`ochevcenc`). `Encoder` has coding blocks from 64 to 8, all divisions into prediction blocks (2NxN, Nx2N, asymmetric, intra NxN), a residual quadtree, merging and vector prediction with temporal candidates, up to three references, B pictures in up to three layers, explicit weights for luma and chroma, sample adaptive offsets, hidden signs, transform skip, levels chosen by their cost, quantisers by block, slices, wavefronts, lossless, keyframes at scene cuts; constant quantiser or quality, mean bit rate in one or two passes, receiver buffers with constant or variable rate and their messages. See [The HEVC encoder](#the-hevc-encoder). `VideoEncoder` codes one picture at a time without delay and as fast as possible: blocks of 16 and 32 with vectors of quarter samples, and deblocking. On eight threads of an Apple M2 a 4K picture takes about 24 ms with 8 bits and 32 ms with 10. `SpliceEncoder` codes pictures for a place in a stream that another encoder made, with its sequence parameter set and without loss (`cu_transquant_bypass_flag`), so that later pictures can still refer to them. Not there: 4:2:2, 4:4:4, more than 10 bits, interlace, tiles, scaling lists, PCM blocks, long-term references, open groups of pictures |
 | AAC-LC encoder (`oc-aac-enc`) | Working: window switching, masking thresholds, M/S by band, average bit rate; mono to 7.1 at all 13 sample rates. 62,400 packets of random spectra decode alike in FFmpeg, CoreAudio (not 7350 Hz, which it does not open) and `oc-aac`, with differences below -130 dB of the loudest sample. No TNS, PNS, intensity stereo, SBR or constant bit rate |
 | AAC-LC decoder (`oc-aac`) | Working: AAC-LC, ADTS and `AudioSpecificConfig`, 1024/128-sample frames, PNS/TNS/M-S/intensity stereo, short windows, 5.1/7.1 channel ordering; matches FFmpeg to f32 rounding |
 | MP3 decoder (`oc-mp3`) | Working: MPEG-1/2/2.5 Layer III, bit exact vs FFmpeg. Header, side info, scalefactors, Huffman with the bit reservoir, requantisation, M/S and intensity stereo, reordering, alias reduction, long/short IMDCT, polyphase synthesis, and LAME gapless trimming. Also decodes Layer I (384 samples/frame, 4-bit allocation, 6-bit scalefactors) and Layer II (allocation tables B.2a-d and MPEG-2, scfsi scalefactors, grouped 3/5/9-level codes, 36/18 slots): Layer II is bit-exact to f32 rounding on the corpus MP2 stream (correlation 1.000000, max diff 7.45e-7 vs FFmpeg's float decoder); Layer I plain stereo decodes and matches FFmpeg's mp1float on the ISO Layer I test vector (mp1-sample.mp1, 32 kHz stereo): correlation 1.000000, max diff 3.27e-5 (float32 rounding); Joint stereo (intensity stereo above bound) is decoded for both layers: Layer I matches mp1float on the ISO test vector (correlation 1.000000, 48 frames); Layer II matches mp2float on a synthetic joint-stereo stream (correlation 1.000000, max diff 2.3e-5). |
@@ -252,6 +252,90 @@ What makes the difference to a direct reading of the specification:
   and reads and writes small CDFs as one word, because a load that overlaps
   two recent stores stalls
   ([Ertl](https://www.complang.tuwien.ac.at/anton/stwlf/)).
+
+## The HEVC encoder
+
+`oc_hevc_enc::Encoder` decides on blocks by the sum of their error and the worth
+of their bits, which it counts with the code that also writes them, so that
+adapting CABAC models are in the count. A look ahead in half the size finds scene
+cuts, weights for fades, first vectors, and how much of each block later pictures
+are predicted from, which gets such blocks a better quantiser.
+
+| Preset | What it tries |
+|---|---|
+| `fastest`, `faster` | division and motion by rough costs (Hadamard sums), then one way to code each block |
+| `fast`, `medium` | the sizes that such a division has, in full; `medium` with all shapes of prediction blocks |
+| `slow` | one size more up and down, two references |
+| `slowest` | all sizes, all intra modes, three references |
+
+Measured against x265 4.3 (black box) and Apple's hardware encoder through
+FFmpeg, on twelve clips of 17 to 100 pictures: four in CIF, three in 720p and
+three in 1080p from media.xiph.org, a part of the Sintel trailer with fades and
+cuts, and a synthetic screen with moving text. Bits for the same PSNR of luma and
+the same SSIM compared with x265 `medium`, at CRF 22, 27, 32 and 37 (the mean of
+the clips, each by Bjøntegaard's method); time for 40 pictures of 1080p (`tractor`,
+CRF 27) on an Apple M2, the best of several runs while the machine had other work,
+and the most memory on all threads:
+
+| | PSNR | SSIM | one thread, 24 pictures | all threads | memory |
+|---|---|---|---|---|---|
+| `fastest` | +6 % | +11 % | 2.2 s | 0.9 s | 253 MB |
+| `faster` | -11 % | -5 % | 4.3 s | 1.5 s | 253 MB |
+| `fast` | -15 % | -9 % | 6.4 s | 2.3 s | 249 MB |
+| `medium` | -20 % | -15 % | 11.6 s | 4.4 s | 249 MB |
+| x265 `ultrafast` | +49 % | n/a | 1.8 s | 0.7 s | 344 MB |
+| x265 `superfast` | +9 % | +16 % | 2.9 s | 1.1 s | 392 MB |
+| x265 `medium` | 0 | 0 | 5.6 s | 2.4 s | 543 MB |
+| x265 `medium`, tuned for PSNR | -5 % | 0 % | | | |
+| x265 `slow` | (-14 %) | (-11 %) | 14.0 s | 6.5 s | 578 MB |
+| VideoToolbox | +62 % | +76 % | hardware | 0.4 s | 99 MB |
+
+Numbers in brackets are for the four CIF clips only, where ours are `fast` -20 %,
+`medium` -26 %, `slow` -30 % and `slowest` -32 % by PSNR. Short clips put keyframes
+at an advantage for encoders that spend less on them. With its default tuning x265
+trades PSNR for looks, which the line tuned for PSNR shows; no one has compared how
+the two look.
+
+How close mean rates come, with `faster` at 0.1, 1 and 5 Mbit/s:
+
+| Clips | one pass | two passes |
+|---|---|---|
+| CIF, 5 s | -4 to +3 % | -1 to +2 % |
+| 720p, 17 s, fades and cuts, black at the end | -5 to -9 % | -1 to -4 % |
+| 720p, 1 s | -5 to -45 % | -6 to +8 % |
+
+Quantiser 51 is the end for a mean rate: 30 kbit/s for 120 pictures per second of
+CIF gave 81 for `foreman`. With a buffer, pictures that do not fit are coded again,
+at last without residuals, so that it never runs dry; a test checks this with
+changes of scene and noise. Constant rates from 30 kbit/s to 3 Mbit/s came to within
+5 % for clips of more than two seconds, from 1 to 30 pictures per second.
+
+What holds it together:
+
+* The encoder keeps the picture that a decoder makes. Unit tests compare the two
+  for every preset, and for streams of random choices: any legal division, merge
+  candidate, vector, reference, weight, quantiser, offset, transform skip and
+  lossless block, with coding tree blocks of 16 to 64, one to three slices, odd
+  settings in the parameter sets, in 8 and 10 bits. 10,000 of these streams decode
+  alike in `oc-hevc`. Of 250, VideoToolbox decodes all alike as well, and FFmpeg all
+  but 54, which are among the 60 with both offsets (8.7.3) and lossless blocks.
+  There FFmpeg differs from the other two and from 8.7.3, by which lossless samples
+  keep their value.
+  `ochevcenc` never makes such streams.
+* Threads and vector instructions do not change a stream: tests compare one, three
+  and eight threads, and streams were the same with NEON, and with and without AVX2
+  on x86_64 (under Rosetta). The path without any vector instructions was only built
+  (i686), not run.
+* Inter prediction blocks of NxN are only legal where the smallest coding block is
+  16 or more (7.4.9.5). The presets have blocks of 8 instead; only the random
+  streams use NxN.
+
+The encoder is not in the `oc-codecs` registry. Everything that walks it (the
+DirectShow filters, the Media Foundation transforms, `install.ps1`) makes a
+decoder of each entry, with a class id and input types from it, and its trait has
+nothing that takes pictures. An encoder there would be registered as a decoder. A
+registry of encoders can come with the first program that looks for one. The
+entry for HEVC decodes what this encoder makes.
 
 ## Building
 
