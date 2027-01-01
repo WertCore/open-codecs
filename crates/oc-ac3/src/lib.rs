@@ -157,14 +157,17 @@ impl Description {
         let mut data = &in_order[..];
         // The frames of the first unit.
         let mut headers: Vec<Header> = Vec::new();
-        let (mut others, mut units, mut bytes) = (0, 0, 0);
+        let (mut others, mut units, mut bytes, mut samples) = (0, 0, 0, 0);
         let mut is_ours = false;
         while !data.is_empty() {
             let header = Header::parse(data)?;
             data = data.get(header.size..).unwrap_or_default();
             if header.kind == Kind::Independent {
                 is_ours = starts_unit_of(&header);
-                units += usize::from(is_ours);
+                if is_ours {
+                    units += 1;
+                    samples += header.samples();
+                }
                 others += usize::from(!is_ours && units == 1);
             }
             if is_ours {
@@ -181,7 +184,6 @@ impl Description {
         let header = headers
             .first()
             .ok_or(Error::Malformed("there is no frame of the first programme"))?;
-        let samples = units * header.samples();
         let bits = 8 * bytes as u64 * u64::from(header.sample_rate);
         Ok(Description {
             speakers: places.iter().map(|place| place.0).collect(),
@@ -215,6 +217,10 @@ struct Route {
     /// If an output is not just the input with its number.
     matrix: Option<Vec<Row>>,
 }
+
+/// The most samples per channel that come out of one packet. Much sound can be in few
+/// bytes, and all of it is in memory at once; containers have 1536 in a packet.
+pub const MAX_SAMPLES: usize = 32 * 1536;
 
 /// Independent substream 0 and the up to eight that depend on it.
 const MAX_SUBSTREAMS: usize = 9;
@@ -254,7 +260,7 @@ impl Decoder {
 
     /// Decodes the first programme of one or more access units, and adds its samples to
     /// `out`, channel by channel for each point in time. If there is an error, nothing
-    /// is added, and the next unit starts from silence.
+    /// is added, and the next unit starts from silence. More than [`MAX_SAMPLES`] are one.
     pub fn decode(&mut self, data: &[u8], out: &mut Vec<f32>) -> Result<Sound> {
         let before = out.len();
         let result = self.decode_units(data, out);
@@ -333,6 +339,10 @@ impl Decoder {
             .any(|s| (s.frame.header.sample_rate, s.frame.header.blocks) != (sample_rate, blocks))
         {
             return Err(Error::Malformed("substreams of different lengths"));
+        }
+        let before = sound.as_ref().map_or(0, |sound| sound.samples);
+        if before + blocks * BLOCK > MAX_SAMPLES {
+            return Err(Error::Unsupported("more than a second of sound in a packet"));
         }
         self.update_route(count)?;
         let route = self.route.as_ref().unwrap();

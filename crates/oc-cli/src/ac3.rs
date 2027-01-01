@@ -117,9 +117,8 @@ pub struct Ac3 {
 impl Ac3 {
     /// The most samples per channel of a unit, and of a packet of MP4.
     pub const LONGEST: u32 = 1536;
-    /// The most of a packet with several. Much sound can be in few bytes, and all of a
-    /// packet is in memory at once.
-    pub const PACKET: u32 = 32 * Ac3::LONGEST;
+    /// The most of a packet with several.
+    pub const PACKET: u32 = oc_ac3::MAX_SAMPLES as u32;
 
     /// The samples per channel of a packet that does not decode.
     pub fn length(&self) -> u32 {
@@ -175,20 +174,17 @@ impl Ac3 {
 
     /// Decodes an access unit, or several.
     pub fn decode(&mut self, unit: &[u8], out: &mut Vec<f32>) -> Result<usize, String> {
-        if let Ok(new) = Description::of(unit) {
-            if new.samples > Ac3::PACKET as usize {
-                return Err("a packet with more than a second of sound".into());
-            }
-            let wanted = self.info.unit.header.sample_rate;
-            if new.header.sample_rate != wanted {
-                self.decoder.reset();
-                let rate = new.header.sample_rate;
-                return Err(format!("the stream changes to {rate} Hz"));
-            }
-            let is_mix = self.options.downmix != Downmix::Off;
-            self.mixed += usize::from(!is_mix && new.speakers != self.info.unit.speakers);
+        let before = out.len();
+        let sound = self.decoder.decode(unit, out).map_err(|e| e.to_string())?;
+        let rate = sound.sample_rate;
+        if rate != self.info.unit.header.sample_rate {
+            out.truncate(before);
+            self.decoder.reset();
+            return Err(format!("the stream changes to {rate} Hz"));
         }
-        let sound = self.decoder.decode(unit, out);
-        sound.map(|_| unit.len()).map_err(|error| error.to_string())
+        if let (Downmix::Off, Ok(new)) = (self.options.downmix, Description::of(unit)) {
+            self.mixed += usize::from(new.speakers != self.info.unit.speakers);
+        }
+        Ok(unit.len())
     }
 }

@@ -29,9 +29,6 @@ struct Groups {
     threes: [[f32; 3]; 32],
     fives: [[f32; 3]; 128],
     elevens: [[f32; 2]; 128],
-    /// Of seven and fifteen levels, one at a time.
-    seven: [f32; 8],
-    fifteen: [f32; 16],
 }
 
 impl Groups {
@@ -42,8 +39,6 @@ impl Groups {
                 threes: [[2.0; 3]; 32],
                 fives: [[2.0; 3]; 128],
                 elevens: [[2.0; 2]; 128],
-                seven: [2.0; 8],
-                fifteen: [2.0; 16],
             };
             for code in 0..27 {
                 let digits = [code / 9, code / 3 % 3, code % 3];
@@ -56,12 +51,6 @@ impl Groups {
             for code in 0..121 {
                 let digits = [code / 11, code % 11];
                 groups.elevens[code] = digits.map(|digit| symmetric(digit, 11));
-            }
-            for code in 0..7 {
-                groups.seven[code] = symmetric(code, 7);
-            }
-            for code in 0..15 {
-                groups.fifteen[code] = symmetric(code, 15);
             }
             groups
         })
@@ -77,8 +66,40 @@ pub struct Mantissas {
     elevens: ([f32; 2], usize),
 }
 
-/// The bits of the asymmetric quantizers, from pointer 6 on.
-const BITS: [u32; 16] = [0, 0, 0, 0, 0, 0, 5, 6, 7, 8, 9, 10, 11, 12, 14, 16];
+/// How to read a mantissa that has its own code.
+#[derive(Clone, Copy)]
+struct Single {
+    bits: u32,
+    /// Changes the first bit, which makes codes that count up from 0 signed.
+    flip: u64,
+    /// The level in the middle, and the distance of two levels, both halved.
+    middle: i32,
+    unit: f32,
+}
+
+const SINGLE: [Single; 16] = {
+    let bits = [0, 0, 0, 3, 0, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14, 16];
+    let nothing = Single {
+        bits: 0,
+        flip: 0,
+        middle: 0,
+        unit: 0.0,
+    };
+    let mut single = [nothing; 16];
+    let mut pointer = 3;
+    while pointer < 16 {
+        single[pointer].bits = bits[pointer];
+        single[pointer].unit = 1.0 / (1u32 << bits[pointer]) as f32;
+        pointer += 1;
+    }
+    // Symmetric, with 7 and 15 levels.
+    single[3].unit = 1.0 / 7.0;
+    single[5].unit = 1.0 / 15.0;
+    (single[3].flip, single[5].flip) = (1 << 63, 1 << 63);
+    (single[3].middle, single[5].middle) = (2, 2);
+    single[4] = nothing;
+    single
+};
 
 impl Mantissas {
     pub fn new() -> Mantissas {
@@ -104,7 +125,6 @@ impl Mantissas {
         let mut worst = 0.0f32;
         for ((&pointer, &exp), out) in pointers.iter().zip(exps).zip(out) {
             let value = match pointer {
-                0 => 0.0,
                 1 => {
                     let (values, used) = &mut self.threes;
                     if *used == 3 {
@@ -123,7 +143,6 @@ impl Mantissas {
                     *used += 1;
                     values[*used - 1]
                 }
-                3 => self.groups.seven[reader.read(3) as usize],
                 4 => {
                     let (values, used) = &mut self.elevens;
                     if *used == 2 {
@@ -133,10 +152,11 @@ impl Mantissas {
                     *used += 1;
                     values[*used - 1]
                 }
-                5 => self.groups.fifteen[reader.read(4) as usize],
+                // All others in the same way, as which one it is cannot be foreseen.
                 _ => {
-                    let count = BITS[usize::from(pointer & 15)];
-                    reader.signed(count) as f32 * SCALE[count as usize - 1]
+                    let single = &SINGLE[usize::from(pointer & 15)];
+                    let code = reader.signed_or_none(single.bits, single.flip);
+                    (2 * code + single.middle) as f32 * single.unit
                 }
             };
             worst = worst.max(value);

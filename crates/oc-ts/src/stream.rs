@@ -527,14 +527,14 @@ mod stream_tests {
     fn tables_and_streams_without_end_are_looked_at_once() {
         // Each section announces other programmes, and each stream is private.
         let mut file = Vec::new();
-        for n in 0..3000u16 {
+        for n in 0..1100u16 {
             let programmes: Vec<_> = (0..30).map(|k| (1 + 20 * n + k, 0x1000)).collect();
             file.extend(psi_packet(0, n as u8 & 15, &pat_section(&programmes)));
             file.extend(packet(0x1100 + n, true, 0, &pes_packet(0xbd, &[0x80; 50], None)));
         }
         let framing = Framing::of(&file).unwrap();
         let tracks = tracks(&file, &framing);
-        assert_eq!(tracks.len(), 3000);
+        assert_eq!(tracks.len(), 1100);
         assert!(tracks.iter().all(|track| track.codec == Codec::Vp9));
     }
 

@@ -5,7 +5,7 @@
 //! a fixed signal, which changes with the place and the sign of every sample.
 
 use oc_ac3::stream::{find_unit, Found};
-use oc_ac3::{Compression, Decoder, Description, Downmix, Error, Kind, Options, Speaker};
+use oc_ac3::{Compression, Decoder, Description, Downmix, Error, Kind, Options, Speaker, MAX_SAMPLES};
 
 macro_rules! stream {
     ($name:literal) => {
@@ -375,5 +375,34 @@ fn a_stream_that_ends_anywhere_is_no_panic() {
             short.resize(unit.len(), 0);
             let _ = decoder.decode(&short, &mut samples);
         }
+    }
+}
+
+#[test]
+fn a_packet_has_a_second_of_sound_at_most() {
+    let (_, short) = stream!("blocks_1.ec3");
+    let (_, long) = stream!("rear_7_1.ec3");
+    let (first, rest) = (units(short)[0], units(long));
+    let several = |count: usize| {
+        let rest = rest.iter().copied().cycle().take(count);
+        rest.collect::<Vec<_>>().concat()
+    };
+    let mut samples = vec![0.5; 7];
+    let mut decoder = Decoder::new(EXACT);
+    decoder.set_speakers(&[Speaker::Left, Speaker::Right]);
+    let sound = decoder.decode(&several(32), &mut samples).unwrap();
+    assert_eq!(sound.samples, MAX_SAMPLES);
+    // The first unit is no measure for the others.
+    let uneven = [first, &several(500)].concat();
+    assert_eq!(Description::of(&uneven).unwrap().samples, 256 + 500 * 1536);
+    // What cannot be described has as little.
+    let refused = [&several(500), &b"no frame"[..]].concat();
+    assert!(Description::of(&refused).is_err());
+    for packet in [uneven, refused] {
+        let mut samples = vec![0.5; 7];
+        let result = decoder.decode(&packet, &mut samples);
+        assert!(matches!(result, Err(Error::Unsupported(what)) if what.contains("a second")));
+        assert!(samples == [0.5; 7]);
+        assert!(samples.capacity() <= 2 * (7 + 2 * MAX_SAMPLES), "{}", samples.capacity());
     }
 }

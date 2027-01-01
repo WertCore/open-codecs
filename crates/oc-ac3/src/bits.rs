@@ -54,6 +54,15 @@ impl<'a> Bits<'a> {
         value as i32
     }
 
+    /// The next `count` bits, 0 to 32, as two's complement after a change of the first
+    /// ones. Without any bits it is 0 or -1.
+    #[inline(always)]
+    pub fn signed_or_none(&mut self, count: u32, change: u64) -> i32 {
+        let value = (self.ahead() ^ change) as i64 >> 1 >> (63 - count);
+        self.at += count as usize;
+        value as i32
+    }
+
     #[inline(always)]
     pub fn flag(&mut self) -> bool {
         self.read(1) != 0

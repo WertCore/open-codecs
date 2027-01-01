@@ -1,7 +1,7 @@
 //! Spectral extension: high frequencies made from lower ones and noise (clause E.2.6).
 
 use crate::bits::Bits;
-use crate::noise::Noise;
+use crate::noise::{Noise, LANES, UNIT};
 use crate::{Error, Result};
 
 /// The sub-bands that by default continue the band before them, as bits
@@ -177,9 +177,12 @@ impl Extension {
             }
         }
         for (band, level) in levels.iter().enumerate().take(self.bands) {
-            let (signal, random) = (channel.signal[band], channel.noise[band] * level);
-            for coef in &mut coefs[self.band(band)] {
-                *coef = *coef * signal + noise.unit() * random;
+            let signal = channel.signal[band];
+            for coefs in coefs[self.band(band)].chunks_mut(LANES) {
+                let random = noise.next(UNIT * channel.noise[band] * level);
+                for (coef, random) in coefs.iter_mut().zip(random) {
+                    *coef = *coef * signal + random;
+                }
             }
         }
     }

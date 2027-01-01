@@ -417,9 +417,32 @@ pub fn is_intact(frame: &[u8], enhanced: bool) -> bool {
 
 /// The remainder of the polynomial x^16 + x^15 + x^2 + 1.
 fn crc(start: u16, data: &[u8]) -> u16 {
-    static TABLE: [u16; 256] = crc_table();
-    data.iter().fold(start, |crc, &byte| {
-        crc << 8 ^ TABLE[usize::from((crc >> 8) as u8 ^ byte)]
+    /// What a byte does to the remainder when so many others follow.
+    static TABLES: [[u16; 256]; 8] = {
+        let mut tables = [crc_table(); 8];
+        let mut following = 1;
+        while following < 8 {
+            let mut byte = 0;
+            while byte < 256 {
+                let before = tables[following - 1][byte];
+                tables[following][byte] = before << 8 ^ tables[0][(before >> 8) as usize];
+                byte += 1;
+            }
+            following += 1;
+        }
+        tables
+    };
+    let mut crc = start;
+    let mut eights = data.chunks_exact(8);
+    for eight in &mut eights {
+        let mut bytes: [u8; 8] = eight.try_into().unwrap();
+        bytes[0] ^= (crc >> 8) as u8;
+        bytes[1] ^= crc as u8;
+        let parts = bytes.iter().zip(TABLES.iter().rev());
+        crc = parts.fold(0, |crc, (&byte, table)| crc ^ table[usize::from(byte)]);
+    }
+    eights.remainder().iter().fold(crc, |crc, &byte| {
+        crc << 8 ^ TABLES[0][usize::from((crc >> 8) as u8 ^ byte)]
     })
 }
 

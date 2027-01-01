@@ -9,7 +9,7 @@ use crate::coupling::Coupling;
 use crate::extension::Extension;
 use crate::header::{Header, BLOCK};
 use crate::mantissa::{read_hybrid, Mantissas, SCALE};
-use crate::noise::Noise;
+use crate::noise::{Noise, DITHER, LANES};
 use crate::tables::{BANDS, BAP, FRAME_STRATEGIES, HEARING, HEBAP};
 use crate::{Error, Result};
 
@@ -807,9 +807,13 @@ fn fill_with_noise(
     } else {
         gain
     };
-    for bin in bins {
-        if state.pointers[bin] == 0 {
-            coefs[bin] = noise.dither() * gain * SCALE[usize::from(state.exps[bin])];
+    let exps = state.exps[bins.clone()].chunks(LANES);
+    let pointers = state.pointers[bins.clone()].chunks(LANES);
+    for ((coefs, exps), pointers) in coefs[bins].chunks_mut(LANES).zip(exps).zip(pointers) {
+        let random = noise.next(DITHER * gain);
+        for (((coef, &exp), &pointer), random) in coefs.iter_mut().zip(exps).zip(pointers).zip(random) {
+            let value = random * SCALE[usize::from(exp & 31)];
+            *coef = if pointer == 0 { value } else { *coef };
         }
     }
 }
