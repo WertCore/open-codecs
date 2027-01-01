@@ -348,9 +348,11 @@ plan to extract the shared ISOBMFF box parsing into an `oc-isobmff` crate.
 XBR and the lossless extension from ETSI TS 102 114, `ocaudio` and `ocprobe` read it
 from raw, WAVE, Matroska, MP4 and MPEG-TS files, and `tests/dts.ps1` compares the FATE
 samples with FFmpeg. On one thread of an M2 it takes 45 to 64 % of FFmpeg's time.
-Lossless output is exact on all public streams, up to 192 kHz. Open (`docs/dts.md`):
-DTS Express, whose tables are not published; the height channels and objects of
-DTS:X; 384 kHz; the player; speed on a real x86_64 CPU.
+Lossless output is exact on all public streams, up to 192 kHz. Dynamic range control,
+dialogue level, stereo, and a choice of assets or presentations are options. Open
+(`docs/dts.md`): DTS Express, whose tables are mostly printed (9.9) but not all; the height channels and
+objects of DTS:X; the upper two of four bands at 384 kHz; the player; speed on a real
+x86_64 CPU.
 
 **AC-3 and E-AC-3. Done.** `crates/oc-ac3` decodes all of ETSI TS 102 366, `ocaudio` and
 `ocprobe` read it from raw streams, WAVE, MP4, Matroska, AVI, MPEG-TS and MPEG program

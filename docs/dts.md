@@ -8,25 +8,81 @@ where the standard contradicts itself or the streams, and what is still open.
 
 | | State |
 |---|---|
-| Core | All channel arrangements of the standard up to five channels, LFE with both rates, prediction, vector coded high bands, intensity and sum/difference coding. All four stored forms: 16 and 14 bits a word in both byte orders |
+| Core | All channel arrangements of the standard, up to eight channels, LFE with both rates, prediction, vector coded high bands, intensity and sum/difference coding. All four stored forms: 16 and 14 bits a word in both byte orders |
 | XCH, XXCH, X96, XBR | DTS-ES, 6.1 and 7.1, 96/24, DTS-HD High Resolution Audio; channels mixed into the core are taken out again |
-| XLL | DTS-HD Master Audio with or without a core, several channel sets, 16 to 24 bits, coded low bits, smoothing buffer, embedded downmixes, up to 192 kHz |
+| XLL | DTS-HD Master Audio with or without a core, several channel sets, up to 32 bits and 256 channels, coded low bits, smoothing buffer, embedded downmixes, up to 192 kHz |
 | Core only | `Options::core_only`, `ocaudio --core` |
+| Several audio assets | Any one of them, or those of a presentation mixed |
 | DTS:X | The channel bed. `Frame::beyond` says that there is more; the standard does not describe it |
-| 352.8 and 384 kHz | Only the lowest of four bands, as audio of 88.2 or 96 kHz. `Frame::source_rate` has the real rate. No sample |
-
-Dynamic range and downmix values are read; they are not applied.
-
-Rejected by name: DTS Express (LBR), partial subsubframes, user defined core
-arrangements and those above five channels, core revisions above 7, X96 revisions
-above 8, XCH with more than one channel, and lossless streams with more than 24 bits
-or 32 channels, with sets of different rates or widths, or without a speaker mask.
-Of several audio assets or presentations the first one is decoded.
+| 352.8 and 384 kHz | The lower two of four bands, as audio of 176.4 or 192 kHz. `Frame::source_rate` has the real rate. No sample |
 
 Lossy formats come out as `f32`. Lossless frames are integers of the depth of the
-source, and `Frame::lossless` is true only where every step to them is settled. Two
-things make it false: something listed under [Open](#open), and the first frame of a
-stream above 96 kHz with a mix, see [Two frequency bands](#two-frequency-bands).
+source, and `Frame::lossless` is true only where every step to them is settled. It is
+false for something listed under [Open](#open), for a changed sampling frequency, for
+output that the options below change, and for the first frame of a stream above 96 kHz
+with a mix, see [Two frequency bands](#two-frequency-bands).
+
+### Options of `ocaudio`
+
+The same as for [AC-3](ac3.md), but without any of them the samples stay as they are.
+
+```
+--drc off|line|heavy          nothing (default), or the gains of the encoder;
+                              DTS has one kind, so line and heavy are the same
+--dialnorm                    the dialogue normalisation gain (5.4.2, 5.8.3, 7.5.3.3)
+--downmix auto|stereo|matrix  two channels: as the stream has coefficients for,
+                              Lo/Ro, or Lt/Rt
+--programme 0-31              one of several audio assets
+--presentation 0-31           the assets that the stream says belong together, mixed
+--core                        the core alone
+```
+
+* *Dynamic range.* The codes of the core are one for each subframe, or one for 256
+  samples in the second auxiliary chunk (5.8.3), which goes first. Those of an audio
+  asset go before both. Gains are those of Table D.4, without a ramp between them.
+* *Stereo.* If the encoder has put a stereo mix into a lossless stream, that is the
+  output. Otherwise the mix for 5.1 that the core or the first channel sets contain is
+  mixed with the coefficients of the stream, from the auxiliary data (5.8.2) or the
+  header of the channel set (8.3.2). Without any, the centre and the surround channels
+  get 3 dB less, LFE is left out, and all become quieter until nothing can be too loud,
+  as for AC-3. The standard has no default of its own.
+* *Presentations.* Gains, limits for the range control and the final gain are as in
+  7.5.3.3, C.5 and C.6, if the stream has them for the loudspeakers of its first asset.
+* New gains are reached over a frame (C.7).
+
+`ocprobe` lists the assets and presentations if there is more than one.
+
+### Rare forms
+
+No sample of these is known. They are written from the standard and tested with
+streams of our own writer, `crates/oc-dts/tests/writer`. FFmpeg gives the same samples for
+the first form and for Lt/Rt sound without a mask; it refuses or leaves out the others.
+
+* *Lossless sources narrower than their container*, such as 20 bits in 24, get zeros at
+  the end (8.3.2, `nBitResolution`).
+* *Channel sets of different widths* are brought to the widest before a mix is taken
+  out, and all have that width in the output.
+* *More than 24 bits.* Only the predictor has a limit of 24 bits (8.5.4), and it stays.
+* *Channel sets of different sampling frequencies.* Each comes out at the highest. One
+  with half of it is joined with an empty upper band by the filter of the format. How a
+  player should do it is not in the standard, so this is never called lossless. Ratios
+  other than powers of two, and a mix between such sets, are rejected by name.
+* *Interpolated sets* (`nFsInterpolate`) hold samples at the frequency after the
+  interpolation (Table 8-5), and come out like that.
+* *No speaker mask.* The channels come out in their order without a place. A residual
+  to a core cannot be assigned then and is rejected. Lt/Rt and headphone sound is stereo.
+* *Channels that are no loudspeaker feeds* become feeds with the coefficients of the
+  stream, for 5.1 if it has them for several layouts.
+* *Core arrangements with six to eight channels* (Table 5-4). Of two surround channels at
+  a side the first is taken for the one beside the listener.
+* *Termination frames* get silence for the samples that they lack (5.4.2, `SHORT`). The
+  standard does not say how a partial subsubframe is coded, so its up to 224 samples
+  are silent as well, and `Frame::dropped` says so.
+
+Rejected by name, as the standard asks for it: core revisions above 7, X96 revisions
+above 8 (the rest of the stream plays) and lossless syntax versions above 1. Its user
+defined core arrangements are for a later definition, and XCH is one channel by
+definition.
 
 ## Constants that are not printed
 
@@ -104,8 +160,11 @@ The first frame of a stream takes its state from those values. For a channel tha
 contains a mix of others they belong to the mix, so there the state starts from zero,
 and the frame does not count as lossless.
 
-DTS Express needs tables that are not printed either. They were not measured, so it
-is rejected.
+DTS Express (clause 9) is not written yet, so it is rejected. Most of its tables are
+printed in 9.9. Not printed are the values behind the four-bit prediction coefficients
+(9.6.3.5), the filter that interpolates its LFE channel (9.6.5.2) and the one for streams
+with limited bandwidth (Table 9-7); these would have to be measured. Some of the printed
+syntax contradicts itself.
 
 ## Where the text and the streams disagree
 
@@ -127,6 +186,8 @@ sweep test or, for XBR, by the reference output beside them:
   residual, and its sign does not count. A scaled core is limited to 24 bits only if
   no mix is taken out afterwards. Where a mix is itself inside a later mix, its gains
   carry the later scales as well: the inverse for the target, the scale for the source.
+  For who listens to the mix the sign does count, and a frequency band only gets the
+  scale if the mix is in that band, too.
 * *Intensity factors (D.3)* are printed with six digits, too few for exact residuals.
   Those below 1 are multiples of 0.000064, and all of them are 10^((n - 64) / 40)
   rounded to that unit, which gives the missing digits. Nothing was measured for this.
@@ -152,10 +213,29 @@ ones with FFmpeg in its bit exact mode.
 
 FFmpeg leaves out the first frames of the `xll_*` files, which are not compared.
 
+Of the options, stereo has been compared:
+
+| | Compared with | Largest difference |
+|---|---|---|
+| Coefficients of a core stream | the reference output of the suite, FFmpeg | 1.3, 1.5 |
+| Coefficients of a lossless stream | FFmpeg | 1 |
+| Stereo inside `xll_71_24_48_768_1` | FFmpeg | 0 |
+| The same at 192 kHz, `xll_51_16_192_768_1` | FFmpeg | 3 steps of 16 bits, in the first ten samples of each frame: the state of the filter goes on from frame to frame here |
+| The mix for 5.1 of twelve other files, then mixed by the usual gains | FFmpeg or the reference, mixed alike | 2.3, and half a step of the output for lossless ones |
+
+No other decoder here applies dynamic range codes, dialogue levels or presentations:
+FFmpeg has no option for them, and libdca 0.0.7 left the samples of a stream with codes
+as they were. The tests check the gains against the tables of the standard.
+
 ## Open
 
-* LFE at 128 times its rate in lossless streams: no sample.
-* Four frequency bands, at 352.8 and 384 kHz: no sample.
+* LFE at 128 times its rate in lossless streams. It decodes with the printed filter. The
+  one for 64 times turned out to differ from the printed one, so this may, too. FFmpeg
+  refuses such streams in the integer mode, and libdca has no lossless decoder, so there
+  is nothing to measure.
+* The upper two of four frequency bands, at 352.8 and 384 kHz. The standard does not say how
+  four bands are joined, and frames have the filter state (8.5.2.4) for two filters, not
+  for the three that pairs of pairs would need. FFmpeg refuses these streams.
 * DTS Express, and the height channels and objects of DTS:X.
 
 Lossless frames that depend on the first two have `Frame::lossless` false.

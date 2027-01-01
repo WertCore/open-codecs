@@ -7,14 +7,15 @@ use crate::crc::crc16;
 use crate::header::CoreHeader;
 use crate::subband::{
     self, read_audio, read_coding, read_high_frequency, read_side, Channel, Coding, Gain, Subframe,
-    Switches,
+    Switches, HISTORY,
 };
-use crate::{tables, Downmix, DownmixKind, Error};
+use crate::{tables, Coefficients, DownmixKind, Error};
 
 pub const SYNC_XCH: u32 = 0x5a5a_5a5a;
 pub const SYNC_XXCH: u32 = 0x4700_4a03;
 pub const SYNC_X96: u32 = 0x1d95_f262;
 const SYNC_AUX: u32 = 0x9a11_05a0;
+const SYNC_REV2_AUX: u32 = 0x7004_c070;
 
 /// LFE samples a 512-tap filter needs from earlier frames, at most.
 pub const LFE_HISTORY: usize = 8;
@@ -44,9 +45,13 @@ pub struct CoreFrame {
     pub coding: Vec<Coding>,
     /// Subsubframes in each subframe.
     pub parts: Vec<usize>,
-    /// Dynamic range code of each subframe, when present.
-    pub range_codes: Vec<u8>,
-    pub downmix: Option<Downmix>,
+    /// Dynamic range codes, each with the number of blocks it is for.
+    pub range_codes: Vec<(usize, u8)>,
+    /// Dialogue normalisation gain in dB.
+    pub dialogue_gain: i32,
+    /// The frame ends with part of a subsubframe, which is silent.
+    pub is_partial: bool,
+    pub downmix: Option<Coefficients>,
     pub xch: Option<usize>,
     pub xxch: Option<usize>,
     pub x96: Option<usize>,
@@ -58,6 +63,7 @@ impl CoreFrame {
             crc_present: self.header.crc_present,
             lossless_steps: self.header.rate == 0x1f,
             sync_every_part: self.header.sync_every_subsubframe,
+            sync_at_end: true,
         }
     }
 
@@ -94,9 +100,6 @@ impl Core {
         let count = r.u(3)? as usize + 1;
         match CHANNELS.get(header.arrangement as usize) {
             None => return Err(Error::Unsupported("user defined channel arrangement")),
-            Some(&n) if n > 5 => {
-                return Err(Error::Unsupported("core arrangement above five channels"))
-            }
             Some(&n) if n != count => return Err(Error::Malformed("primary channel count")),
             Some(_) => {}
         }
@@ -118,6 +121,8 @@ impl Core {
             coding,
             parts: Vec::with_capacity(subframe_count),
             range_codes: Vec::new(),
+            dialogue_gain: header.dialog_gain,
+            is_partial: false,
             downmix: None,
             xch: None,
             xxch: None,
@@ -127,10 +132,9 @@ impl Core {
         let mut start = 0;
         for index in 0..subframe_count {
             let parts = r.u(2)? as usize + 1;
-            if r.u(3)? != 0 {
-                return Err(Error::Unsupported("partial subsubframe"));
-            }
-            if start + parts * 8 > header.blocks {
+            // A normal frame has no partial subsubframe, whatever it says.
+            let partial = r.u(3)? as usize * !header.normal as usize;
+            if start + parts * 8 + partial > header.blocks {
                 return Err(Error::Malformed("subframes exceed the frame"));
             }
             let subframe = Subframe {
@@ -141,7 +145,7 @@ impl Core {
             let channels = &mut self.channels;
             let sides = read_side(&mut r, &frame.coding, channels, &[], subframe)?;
             if header.dynamic_range {
-                frame.range_codes.push(r.u(8)? as u8);
+                frame.range_codes.push((parts * 8, r.u(8)? as u8));
             }
             if header.crc_present {
                 r.skip(16)?;
@@ -151,6 +155,12 @@ impl Core {
                 let count = if header.lfe_factor == 64 { 4 } else { 2 };
                 read_lfe(&mut r, count * parts, &mut self.lfe)?;
             }
+            // The standard says how many samples a partial subsubframe has, and
+            // not how they are coded. At most 224 end a sequence.
+            let switches = Switches {
+                sync_at_end: partial == 0,
+                ..switches
+            };
             read_audio(
                 &mut r,
                 switches,
@@ -162,14 +172,30 @@ impl Core {
             )?;
             frame.parts.push(parts);
             start += parts * 8;
+            if partial > 0 {
+                if index + 1 != subframe_count {
+                    return Err(Error::Malformed("partial subsubframe before the end"));
+                }
+                if start + partial != header.blocks {
+                    break;
+                }
+                // The rest of the frame is silent, as what it lacks is.
+                frame.is_partial = true;
+                frame.header.blocks = start;
+                frame.header.padding += partial * 32;
+                for channel in &mut self.channels {
+                    channel.rows.truncate(HISTORY + start);
+                }
+                break;
+            }
         }
-        if start != header.blocks {
+        if start != frame.header.blocks {
             return Err(Error::Malformed("subframes do not fill the frame"));
         }
         for channel in &mut self.channels {
             channel.end_frame();
         }
-        if header.time_stamp {
+        if header.time_stamp && !frame.is_partial {
             r.skip(32)?;
         }
         find_extensions(data, r.bit_pos().div_ceil(8), &mut frame);
@@ -207,6 +233,7 @@ fn find_extensions(data: &[u8], end_of_audio: usize, frame: &mut CoreFrame) {
         let left = data.len() - at;
         match word {
             SYNC_AUX if frame.downmix.is_none() => frame.downmix = read_aux(&data[at..], frame),
+            SYNC_REV2_AUX => read_rev2_aux(&data[at..], frame),
             _ if frame.header.extension.is_none() => {}
             // The size counts to the end of the frame, less one in most
             // streams (clause 6.4.2).
@@ -226,7 +253,7 @@ fn find_extensions(data: &[u8], end_of_audio: usize, frame: &mut CoreFrame) {
 }
 
 /// Auxiliary data (Table 5-31): the dynamic downmix coefficients.
-fn read_aux(data: &[u8], frame: &CoreFrame) -> Option<Downmix> {
+fn read_aux(data: &[u8], frame: &CoreFrame) -> Option<Coefficients> {
     let mut r = BitReader::new(data);
     r.skip(32).ok()?;
     if r.flag().ok()? {
@@ -244,5 +271,51 @@ fn read_aux(data: &[u8], frame: &CoreFrame) -> Option<Downmix> {
     r.byte_align().ok()?;
     r.skip(16).ok()?;
     let end = r.bit_pos() / 8;
-    (crc16(&data[4..end]) == 0).then_some(Downmix { kind, coefficients })
+    (crc16(&data[4..end]) == 0).then_some(Coefficients { kind, coefficients })
+}
+
+/// The second auxiliary chunk (Table 5-33): dynamic range and dialogue level,
+/// which take the place of those of the frame.
+fn read_rev2_aux(data: &[u8], frame: &mut CoreFrame) {
+    let size = (data[4] >> 1) as usize + 1;
+    let chunk = match data.get(4..4 + size) {
+        Some(chunk) if size > 4 && crc16(chunk) == 0 => chunk,
+        _ => return,
+    };
+    let mut r = BitReader::new(&chunk[..size - 2]);
+    // Nothing of the frame changes unless all of the chunk can be read.
+    let mut read = || -> Result<(Option<Vec<u8>>, Option<i32>), Error> {
+        r.skip(7)?;
+        if r.flag()? {
+            r.skip(8)?;
+        }
+        if !r.flag()? {
+            return Ok((None, None));
+        }
+        let (has_range, has_level) = (r.flag()?, r.flag()?);
+        let version = if has_range { r.u(4)? } else { 0 };
+        r.byte_align()?;
+        let mut codes = None;
+        if has_range {
+            let parts = frame.header.blocks / 8;
+            let all = (0..parts).map(|_| Ok(r.u(8)? as u8));
+            let all = all.collect::<Result<Vec<u8>, Error>>()?;
+            // Other versions are to be ignored, and then nothing is compressed.
+            codes = Some(if version == 1 { all } else { Vec::new() });
+        }
+        let level = if has_level {
+            Some(r.u(5)? as i32)
+        } else {
+            None
+        };
+        Ok((codes, level))
+    };
+    if let Ok((codes, level)) = read() {
+        if let Some(codes) = codes {
+            frame.range_codes = codes.into_iter().map(|code| (8, code)).collect();
+        }
+        if let Some(level) = level {
+            frame.dialogue_gain = -level;
+        }
+    }
 }

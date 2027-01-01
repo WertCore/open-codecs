@@ -29,6 +29,11 @@
 //! stream prefers. `--programme` is for streams with several. `--no-dither` puts
 //! nothing where the encoder asks for noise, and `--ignore-crc` decodes frames whose
 //! check sums are wrong.
+//!
+//! DTS has the same options. It stays as it was without them: `--drc line` uses the
+//! gains of the encoder, and `heavy` the same, as there is one kind. `--programme` is
+//! the number of an audio asset, and `--presentation` mixes those that the stream says
+//! belong together; `ocprobe` lists both.
 
 use std::env;
 use std::fs;
@@ -38,10 +43,11 @@ use std::process::ExitCode;
 use oc_ac3::{Compression, Downmix};
 use oc_cli::output::check_paths;
 use oc_cli::sound::{part_path, Codec, Options, Track};
+use oc_dts::Downmix as Dts;
 use oc_opus::Loudness;
 
 fn usage() -> ExitCode {
-    eprintln!("usage: ocaudio <input.aac|input.flac|input.mp4|input.m4a|input.caf|input.mkv|input.avi|input.ts|input.ogg|input.opus|input.dts|input.ac3|input.eac3|input.vob|input.wav> <output.wav|output.f32> [--raw] [--start <seconds>] [--length <seconds>] [--r128 track|album] [--core] [--drc off|line|heavy] [--dialnorm] [--downmix auto|stereo|matrix] [--programme 0-7] [--no-dither] [--ignore-crc]");
+    eprintln!("usage: ocaudio <input.aac|input.flac|input.mp4|input.m4a|input.caf|input.mkv|input.avi|input.ts|input.ogg|input.opus|input.dts|input.ac3|input.eac3|input.vob|input.wav> <output.wav|output.f32> [--raw] [--start <seconds>] [--length <seconds>] [--r128 track|album] [--core] [--drc off|line|heavy] [--dialnorm] [--downmix auto|stereo|matrix] [--programme 0-31] [--presentation 0-31] [--no-dither] [--ignore-crc]");
     eprintln!("Where the format of the sound changes, it goes on in output.part2.wav and so on, which must not exist.");
     ExitCode::from(2)
 }
@@ -65,23 +71,30 @@ fn main() -> ExitCode {
         match arg {
             "--raw" => raw = true,
             "--core" => dts.core_only = true,
-            "--dialnorm" => ac3.normalize_dialogue = true,
+            "--dialnorm" => {
+                ac3.normalize_dialogue = true;
+                dts.normalize_dialogue = true;
+            }
             "--no-dither" => ac3.dither = false,
             "--ignore-crc" => ac3.verify = false,
             "--programme" => match rest.next().and_then(|number| number.parse().ok()) {
-                Some(number @ 0..=7) => ac3.programme = number,
+                Some(number @ 0..=31) => (ac3.programme, dts.asset) = (number, number),
+                _ => return usage(),
+            },
+            "--presentation" => match rest.next().and_then(|number| number.parse().ok()) {
+                Some(number @ 0..=31) => dts.presentation = Some(number),
                 _ => return usage(),
             },
             "--drc" => match rest.next() {
                 Some("off") => ac3.compression = Compression::Off,
-                Some("line") => ac3.compression = Compression::Line,
-                Some("heavy") => ac3.compression = Compression::Heavy,
+                Some("line") => (ac3.compression, dts.compress) = (Compression::Line, true),
+                Some("heavy") => (ac3.compression, dts.compress) = (Compression::Heavy, true),
                 _ => return usage(),
             },
             "--downmix" => match rest.next() {
-                Some("auto") => ac3.downmix = Downmix::Auto,
-                Some("stereo") => ac3.downmix = Downmix::Stereo,
-                Some("matrix") => ac3.downmix = Downmix::Matrix,
+                Some("auto") => (ac3.downmix, dts.downmix) = (Downmix::Auto, Dts::Auto),
+                Some("stereo") => (ac3.downmix, dts.downmix) = (Downmix::Stereo, Dts::Stereo),
+                Some("matrix") => (ac3.downmix, dts.downmix) = (Downmix::Matrix, Dts::Matrix),
                 _ => return usage(),
             },
             "--r128" => match rest.next() {

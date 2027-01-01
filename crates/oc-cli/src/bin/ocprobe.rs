@@ -1327,6 +1327,19 @@ fn dts_fields(info: Option<oc_cli::dts::Info>) {
     if info.unit != 0 {
         field("samples per access unit", &info.unit.to_string());
     }
+    let contents = &info.contents;
+    if contents.assets.len() > 1 {
+        for (number, asset) in contents.assets.iter().enumerate() {
+            let name = oc_cli::dts::asset_name(asset.as_ref());
+            field("programme", &format!("{number}: {name}"));
+        }
+    }
+    if contents.presentations.len() > 1 || contents.assets.len() > 1 {
+        for (number, assets) in contents.presentations.iter().enumerate() {
+            let assets: Vec<String> = assets.iter().map(usize::to_string).collect();
+            field("presentation", &format!("{number}: programme {}", assets.join(" + ")));
+        }
+    }
     if let Some(problem) = &info.problem {
         field("problem", &problem.to_string());
     }

@@ -132,6 +132,10 @@ pub mod speaker {
     pub const CHR: u32 = 0x40_0000;
     pub const LHR: u32 = 0x80_0000;
     pub const RHR: u32 = 0x100_0000;
+    /// Below the ears of the listener.
+    pub const CL: u32 = 0x200_0000;
+    pub const LL: u32 = 0x400_0000;
+    pub const RL: u32 = 0x800_0000;
 }
 
 /// XXCH (clause 6.5): up to four sets of further channels. Returns the
@@ -800,6 +804,8 @@ mod tests {
             coding: vec![Coding::default()],
             parts: vec![1],
             range_codes: Vec::new(),
+            dialogue_gain: 0,
+            is_partial: false,
             downmix: None,
             xch: None,
             xxch: None,

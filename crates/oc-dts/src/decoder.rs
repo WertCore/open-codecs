@@ -8,6 +8,8 @@ use crate::extension::{
 };
 use crate::header::WordForm;
 use crate::lossless::{self, CorePcm, Joints};
+use crate::output::{self, Controls, Ramp, Sound, StereoMix};
+use crate::presentation::{number_assets, Presentation};
 use crate::smoothing::Smoothing;
 use crate::stream::substreams;
 use crate::subband::{Channel, HISTORY};
@@ -15,7 +17,7 @@ use crate::substream::{component, Asset, Substream};
 use crate::synthesis::{
     interpolate_lfe, interpolate_lossless_lfe, Filter, Real, Synthesis, System,
 };
-use crate::{layout, xll, Error};
+use crate::{layout, xll, DownmixKind, Error};
 
 /// What a decoder should do with a stream.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -25,6 +27,34 @@ pub struct Options {
     /// Return the lossy formats as 24-bit integers from the filter bank that
     /// lossless decoding builds on, not as `f32`.
     pub fixed_point: bool,
+    /// Reduces the difference between loud and quiet with the gains that the
+    /// stream has for it (clauses 5.5.1, 5.8.3 and 7.5.3.3).
+    pub compress: bool,
+    /// Makes speech equally loud in all streams with the dialogue normalisation
+    /// gain of the stream.
+    pub normalize_dialogue: bool,
+    pub downmix: Downmix,
+    /// Which one to decode if there are several audio assets, by the order in
+    /// [`Contents::assets`](crate::Contents::assets).
+    pub asset: u8,
+    /// Plays the assets of an audio presentation together, by the order in
+    /// [`Contents::presentations`](crate::Contents::presentations). `asset` has
+    /// no meaning then.
+    pub presentation: Option<u8>,
+}
+
+/// Which channels come out.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Downmix {
+    /// All that there are.
+    #[default]
+    Off,
+    /// Two, in the way that the stream has coefficients for.
+    Auto,
+    /// Conventional stereo (Lo/Ro).
+    Stereo,
+    /// Stereo for a surround decoder (Lt/Rt).
+    Matrix,
 }
 
 /// The coding a frame uses, by the names the formats are sold under.
@@ -83,8 +113,8 @@ pub struct Frame {
     /// Every sample is what the encoder was given. Lossless streams are also
     /// `false` where that has not been shown: the core has an LFE channel
     /// interpolated 128 times, there are four frequency bands (384 kHz) of
-    /// which only the first is returned, or the first samples of a stream at
-    /// 192 kHz depend on a frame that is not there.
+    /// which only the first two are returned, or the first samples of a stream
+    /// at 192 kHz depend on a frame that is not there.
     pub lossless: bool,
     /// The stream has more than the channels returned here, such as the height
     /// channels and objects of DTS:X.
@@ -146,6 +176,7 @@ struct Lossy {
     speakers: Vec<u32>,
     sets: Vec<ChannelSet>,
     wide: bool,
+    /// The core channels keep the mix of the others that the encoder put there.
     keep_mix: bool,
 }
 
@@ -157,7 +188,7 @@ impl Lossy {
 }
 
 /// PCM of one number system by channel, with the speaker of each.
-struct Planes<T> {
+struct Pcm<T> {
     speakers: Vec<u32>,
     samples: Vec<Vec<T>>,
     sample_rate: u32,
@@ -180,6 +211,8 @@ pub struct Decoder {
     joints: Joints,
     /// Sampling frequency of the last lossless frame.
     lossless_rate: u32,
+    ramp: Ramp,
+    presentation: Presentation,
 }
 
 impl Decoder {
@@ -202,29 +235,54 @@ impl Decoder {
     /// Decodes one access unit: a core frame in any of its stored forms, the
     /// extension substreams after it, or both.
     pub fn decode_frame(&mut self, unit: &[u8]) -> Result<Frame, Error> {
+        let sound = match self.options.presentation {
+            Some(number) => self.presentation.decode(unit, number, &self.options)?,
+            None => self.decode(unit)?,
+        };
+        output::finish(sound, &self.options, &mut self.ramp)
+    }
+
+    /// Decodes an asset of an access unit as it is.
+    pub(crate) fn decode(&mut self, unit: &[u8]) -> Result<Sound, Error> {
         let (core_range, list) = substreams(unit).ok_or(Error::NoFrames)?;
         let mut dropped = None;
         let mut note = |error: Error| {
             dropped.get_or_insert(error);
         };
 
-        let mut asset = None;
-        if !self.options.core_only || core_range.is_none() {
+        let has_core = core_range.is_some();
+        let mut all = Vec::new();
+        if !self.options.core_only || !has_core {
             for range in &list {
                 let data = &unit[range.start..range.end.min(unit.len())];
                 match self.read_substream(data) {
-                    Ok(found) if asset.is_none() => asset = Some((found, data)),
-                    Ok(_) => {}
+                    Ok(found) => all.push((found, data)),
                     Err(error) => note(error),
                 }
             }
         }
+        let substreams = all.iter().map(|(found, _)| found);
+        let choice = number_assets(has_core, substreams)
+            .into_iter()
+            .nth(self.options.asset.into());
+        let choice = match choice {
+            Some(choice) => choice,
+            None if dropped.is_some() && self.options.asset == 0 => {
+                return Err(dropped.unwrap_or(Error::NoFrames));
+            }
+            None => return Err(Error::Malformed("no audio asset of this number")),
+        };
+        let core_range = core_range.filter(|_| choice.core);
+        let asset = choice.extension.map(|(substream, asset)| {
+            let (found, data) = &all[substream];
+            (&found.assets[asset], *data)
+        });
 
         let core_data = core_range.map(|range| {
             let form = WordForm::detect(unit).unwrap_or(WordForm::Big16);
             form.unpack(&unit[..range.end.min(unit.len())])
         });
-        let inner_core = asset.as_ref().and_then(|(asset, data)| {
+        let inner_core = asset.and_then(|(asset, data)| {
             let (start, end) = asset.core?;
             data.get(start..end)
         });
@@ -240,11 +298,14 @@ impl Decoder {
                     return Err(error);
                 }
             };
+            if frame.is_partial {
+                note(Error::Unsupported("partial subsubframe"));
+            }
             let part = |range: Option<(usize, usize)>| {
                 let (start, end) = range?;
-                asset.as_ref()?.1.get(start..end)
+                asset?.1.get(start..end)
             };
-            let parts = asset.as_ref().map(|(asset, _)| ExtensionData {
+            let parts = asset.map(|(asset, _)| ExtensionData {
                 xbr: part(asset.xbr),
                 xxch: part(asset.xxch),
                 x96: part(asset.x96),
@@ -253,18 +314,14 @@ impl Decoder {
             lossy = Some(self.read_extensions(data, frame, parts, &mut note));
         }
 
-        let express = asset
-            .as_ref()
-            .is_some_and(|(asset, _)| asset.components & component::LBR != 0);
+        let express = asset.is_some_and(|(asset, _)| asset.components & component::LBR != 0);
         if lossy.is_none() && express {
             return Err(Error::Unsupported("DTS Express (LBR) coding"));
         }
 
         let mut lossless = None;
-        let has_lossless = asset.as_ref().is_some_and(|(asset, _)| asset.xll.is_some());
-        let xll_data = asset
-            .as_ref()
-            .and_then(|(asset, data)| Some((asset, asset.xll?, data)));
+        let has_lossless = asset.is_some_and(|(asset, _)| asset.xll.is_some());
+        let xll_data = asset.and_then(|(asset, data)| Some((asset, asset.xll?, data)));
         if let Some((asset, xll, data)) = xll_data {
             let data = &data[asset.xll_offset.min(data.len())..];
             let data = &data[..xll.size.min(data.len())];
@@ -286,20 +343,15 @@ impl Decoder {
             self.joints = Joints::default();
         }
 
-        let profile = profile(lossy.as_ref(), asset.as_ref().map(|(asset, _)| asset));
-        if !has_lossless && !self.options.fixed_point {
-            let Some(lossy) = lossy else {
-                return Err(dropped.unwrap_or(Error::Unsupported("asset without a core")));
-            };
-            let planes = self.synthesise::<f32>(&lossy, |decoder| &mut decoder.float_banks);
-            return Ok(finish_float(
-                profile,
-                planes,
-                lossy.core.header.source_bits,
-                dropped,
-            ));
-        }
+        let asset = asset.map(|(asset, _)| asset);
+        let profile = profile(lossy.as_ref(), asset);
+        let as_mix = self.options.downmix != Downmix::Off;
         if let Some(lossy) = &mut lossy {
+            // The core has a mix of the other channels already.
+            let is_mix = lossy.sets.iter().all(|set| set.embedded.is_some());
+            if as_mix && is_mix && lossless.is_none() {
+                lossy.sets.clear();
+            }
             lossy.keep_mix = lossless.is_some();
             // The residual is one to the core alone, interpolated, even when the
             // core has an X96 extension: its public stream comes out clean only so.
@@ -307,30 +359,79 @@ impl Decoder {
                 self.widen(lossy);
             }
         }
-        let planes = lossy
-            .as_ref()
-            .map(|lossy| self.synthesise::<f64>(lossy, |decoder| &mut decoder.fixed_banks));
-        match lossless {
-            Some(sets) => {
+        let mut controls = controls(lossy.as_ref(), asset);
+        if let Some(mix) = asset.and_then(|asset| asset.mix.clone()) {
+            let substream = choice
+                .extension
+                .map_or(0, |(number, _)| all[number].0.index);
+            let known = self.fixed[substream as usize].as_ref();
+            let fixed = known.and_then(|known| known.fixed.as_ref());
+            controls.mixing = fixed.map(|fixed| (mix, fixed.mixes.clone()));
+        }
+        let is_float = !has_lossless && !self.options.fixed_point;
+        let mut sound = Sound {
+            profile,
+            speakers: Vec::new(),
+            planes: output::Planes::I32(Vec::new()),
+            sample_rate: 0,
+            source_rate: 0,
+            bits: 24,
+            lossless: false,
+            beyond: false,
+            dropped: None,
+            controls,
+        };
+        match (lossy, lossless) {
+            (lossy, Some(sets)) => {
                 let settled = lossy.as_ref().map_or(true, Lossy::is_settled);
-                let result =
-                    finish_lossless(profile, sets, planes, settled, dropped, &mut self.joints);
+                let core = lossy.as_ref().map(|lossy| {
+                    let pcm = self.synthesise::<f64>(lossy, |decoder| &mut decoder.fixed_banks);
+                    CorePcm {
+                        speakers: pcm.speakers,
+                        samples: pcm.samples,
+                        sample_rate: pcm.sample_rate,
+                    }
+                });
+                let representation = asset.and_then(|asset| asset.details.as_ref()?.representation);
+                let result = add_lossless(sets, core, settled, as_mix, &mut self.joints, sound);
                 if result.is_err() {
                     self.joints = Joints::default();
                 }
-                result
+                sound = result?;
+                // Lt/Rt and audio for headphones have no loudspeaker mask.
+                if matches!(representation, Some(2 | 3)) && sound.speakers == [0, 0] {
+                    sound.speakers = vec![speaker::L, speaker::R];
+                }
             }
-            None => {
-                let Some(planes) = planes else {
-                    return Err(dropped.unwrap_or(Error::Malformed("no lossless frame yet")));
-                };
-                Ok(finish_fixed(profile, planes, dropped))
+            (Some(lossy), None) => {
+                let padding = lossy.core.header.padding;
+                if is_float {
+                    let pcm = self.synthesise::<f32>(&lossy, |decoder| &mut decoder.float_banks);
+                    sound.bits = lossy.core.header.source_bits;
+                    sound.take(pcm, output::Planes::F32, padding);
+                } else {
+                    let pcm = self.synthesise::<f64>(&lossy, |decoder| &mut decoder.fixed_banks);
+                    let whole = |planes: Vec<Vec<f64>>| {
+                        let plane = |p: &Vec<f64>| p.iter().map(|&v| v as i32).collect();
+                        output::Planes::I32(planes.iter().map(plane).collect())
+                    };
+                    sound.take(pcm, whole, padding);
+                }
+            }
+            (None, None) => {
+                return Err(dropped.unwrap_or(match has_lossless {
+                    true => Error::Malformed("no lossless frame yet"),
+                    false => Error::Unsupported("asset without a core"),
+                }));
             }
         }
+        sound.dropped = dropped;
+        Ok(sound)
     }
 
-    /// Reads an extension substream header and returns its first asset.
-    fn read_substream(&mut self, data: &[u8]) -> Result<Asset, Error> {
+    /// Reads an extension substream header, and keeps one with static fields for
+    /// the frames after it.
+    fn read_substream(&mut self, data: &[u8]) -> Result<Substream, Error> {
         let index = {
             let mut r = BitReader::new(data);
             r.skip(40)?;
@@ -338,15 +439,15 @@ impl Decoder {
         };
         self.fixed.resize(4, None);
         let substream = Substream::read(data, self.fixed[index].as_ref())?;
-        let asset = substream
-            .assets
-            .first()
-            .cloned()
-            .ok_or(Error::Malformed("extension substream without assets"))?;
         if substream.fixed.is_some() {
-            self.fixed[index] = Some(substream);
+            self.fixed[index] = Some(substream.clone());
+        } else if let Some(known) = &mut self.fixed[index] {
+            // How to mix an asset may be news in any frame.
+            for (known, new) in known.assets.iter_mut().zip(&substream.assets) {
+                known.mix.clone_from(&new.mix);
+            }
         }
-        Ok(asset)
+        Ok(substream)
     }
 
     /// Adds the lossy extensions to the subband samples of the core.
@@ -466,14 +567,15 @@ impl Decoder {
         &mut self,
         lossy: &Lossy,
         banks: impl Fn(&mut Self) -> &mut Vec<Bank<T>>,
-    ) -> Planes<T> {
+    ) -> Pcm<T> {
         let header = &lossy.core.header;
         let filter = if header.perfect_reconstruction {
             Filter::Perfect
         } else {
             Filter::NonPerfect
         };
-        let count = self.core.channels.len() + self.extra.len();
+        let extra: usize = lossy.sets.iter().map(|set| set.coding.len()).sum();
+        let count = self.core.channels.len() + extra;
         let mut list = std::mem::take(banks(self));
         list.resize_with(count, Bank::default);
         let blocks = header.blocks;
@@ -495,20 +597,23 @@ impl Decoder {
         }
         *banks(self) = list;
 
-        let pair = |samples: &mut Vec<Vec<T>>, at: usize| {
-            let (a, b) = samples.split_at_mut(at + 1);
-            for (a, b) in a[at].iter_mut().zip(&mut b[0]) {
-                (*a, *b) = ((*a + *b).clip(), (*a - *b).clip());
+        // Sum and difference become the two channels again (C.3.5).
+        let mut pair = |left, right| {
+            let place = |speaker| lossy.speakers.iter().position(|&s| s == speaker);
+            if let (Some(left), Some(right)) = (place(left), place(right)) {
+                let (a, b) = samples.split_at_mut(right);
+                for (a, b) in a[left].iter_mut().zip(&mut b[0]) {
+                    (*a, *b) = ((*a + *b).clip(), (*a - *b).clip());
+                }
             }
         };
-        let front = lossy.speakers.iter().position(|&s| s == speaker::L);
         if header.front_sum_difference || header.arrangement == 3 {
-            if let Some(at) = front {
-                pair(&mut samples, at);
-            }
+            pair(speaker::L, speaker::R);
         }
-        if header.surround_sum_difference && matches!(header.arrangement, 8 | 9) {
-            pair(&mut samples, lossy.core.coding.len() - 2);
+        if header.surround_sum_difference {
+            pair(speaker::LS, speaker::RS);
+            pair(speaker::LSS, speaker::RSS);
+            pair(speaker::LSR, speaker::RSR);
         }
 
         let mut speakers = lossy.speakers.clone();
@@ -533,7 +638,7 @@ impl Decoder {
         if !lossy.keep_mix {
             remove_downmix(lossy, &speakers, &mut samples);
         }
-        Planes {
+        Pcm {
             speakers,
             samples,
             sample_rate: header.sample_rate * if lossy.wide { 2 } else { 1 },
@@ -621,88 +726,116 @@ fn remove_downmix<T: System>(lossy: &Lossy, speakers: &[u32], samples: &mut [Vec
     }
 }
 
-fn interleave<S: Copy, D: Default + Clone>(
-    planes: &[Vec<S>],
-    order: &[usize],
-    convert: impl Fn(S) -> D,
-) -> Vec<D> {
-    let count = order.len();
-    let length = planes.iter().map(Vec::len).min().unwrap_or(0);
-    let mut out = vec![D::default(); length * count];
-    for (channel, &index) in order.iter().enumerate() {
-        let samples = out[channel.min(length * count)..].iter_mut().step_by(count);
-        for (out, &v) in samples.zip(&planes[index]) {
-            *out = convert(v);
+impl Sound {
+    /// Takes the samples of a lossy frame.
+    fn take<T>(
+        &mut self,
+        pcm: Pcm<T>,
+        planes: impl Fn(Vec<Vec<T>>) -> output::Planes,
+        padding: usize,
+    ) {
+        self.speakers = pcm.speakers;
+        self.planes = planes(pcm.samples);
+        self.sample_rate = pcm.sample_rate;
+        self.source_rate = pcm.sample_rate;
+        if padding > 0 {
+            self.planes.pad(padding);
         }
     }
-    out
 }
 
-fn finish_float(profile: Profile, planes: Planes<f32>, bits: u32, dropped: Option<Error>) -> Frame {
-    let (order, channel_mask) = layout::output_order(&planes.speakers);
-    Frame {
-        profile,
-        sample_rate: planes.sample_rate,
-        source_rate: planes.sample_rate,
-        channels: order.len(),
-        channel_mask,
-        bits,
-        samples: Samples::F32(interleave(&planes.samples, &order, |v| v)),
-        lossless: false,
-        beyond: false,
-        dropped,
+/// The metadata for the output options. That of the asset goes before that of
+/// its core.
+fn controls(lossy: Option<&Lossy>, asset: Option<&Asset>) -> Controls {
+    let mut controls = Controls::default();
+    if let Some(lossy) = lossy {
+        let core = &lossy.core;
+        controls.range.clone_from(&core.range_codes);
+        controls.dialogue_gain = core.dialogue_gain;
+        if let Some(mix) = &core.downmix {
+            let count = core.coding.len().min(lossy.speakers.len());
+            let mut speakers = lossy.speakers[..count].to_vec();
+            if core.header.lfe_factor > 0 {
+                speakers.push(speaker::LFE1);
+            }
+            controls
+                .mixes
+                .extend(stereo_mix(mix.kind, &speakers, |side| {
+                    mix.coefficients.chunks(speakers.len()).nth(side)
+                }));
+        }
     }
-}
-
-fn finish_fixed(profile: Profile, planes: Planes<f64>, dropped: Option<Error>) -> Frame {
-    let (order, channel_mask) = layout::output_order(&planes.speakers);
-    Frame {
-        profile,
-        sample_rate: planes.sample_rate,
-        source_rate: planes.sample_rate,
-        channels: order.len(),
-        channel_mask,
-        bits: 24,
-        samples: Samples::I32(interleave(&planes.samples, &order, |v| v as i32)),
-        lossless: false,
-        beyond: false,
-        dropped,
+    if let Some(asset) = asset {
+        if let Some(code) = asset.range.code {
+            controls.range = vec![(1, code)];
+        }
+        if !asset.range.blocks.is_empty() {
+            controls.range = asset.range.blocks.iter().map(|&code| (1, code)).collect();
+        }
+        controls.stereo_range = asset.range.stereo;
+        if let Some(gain) = asset.dialogue_gain {
+            controls.dialogue_gain = gain;
+        }
     }
+    controls
 }
 
-fn finish_lossless(
-    profile: Profile,
+/// Coefficients in Q15 for two outputs, each from `row`.
+fn stereo_mix<'a>(
+    kind: DownmixKind,
+    speakers: &[u32],
+    row: impl Fn(usize) -> Option<&'a [i32]>,
+) -> Option<StereoMix> {
+    if !matches!(kind, DownmixKind::LoRo | DownmixKind::LtRt) {
+        return None;
+    }
+    let (left, right) = (row(0)?, row(1)?);
+    let gains = speakers.iter().zip(left.iter().zip(right));
+    let gain = |v: &i32| f64::from(*v) / f64::from(1 << 15);
+    Some(StereoMix {
+        kind,
+        gains: gains.map(|(&s, (l, r))| (s, [gain(l), gain(r)])).collect(),
+    })
+}
+
+fn add_lossless(
     sets: xll::Sets,
-    planes: Option<Planes<f64>>,
+    core: Option<CorePcm>,
     settled: bool,
-    dropped: Option<Error>,
+    as_mix: bool,
     joints: &mut Joints,
-) -> Result<Frame, Error> {
-    let core = planes.map(|planes| CorePcm {
-        speakers: planes.speakers,
-        samples: planes.samples,
-        sample_rate: planes.sample_rate,
-    });
-    let beyond = sets.beyond;
+    mut sound: Sound,
+) -> Result<Sound, Error> {
+    sound.beyond = sets.beyond;
     let list = sets.list;
     let from_core = list.iter().any(|set| set.header.needs_core());
     let source_rate = list.iter().map(|set| set.header.sample_rate).max();
-    let source_rate = source_rate.unwrap_or(0);
-    let (out, complete) = lossless::assemble(list, core.as_ref(), joints)?;
-    let lossless = complete && (settled || !from_core);
-    let (order, channel_mask) = layout::output_order(&out.speakers);
-    Ok(Frame {
-        profile,
-        sample_rate: out.sample_rate,
-        source_rate,
-        channels: order.len(),
-        channel_mask,
-        bits: out.bits,
-        samples: Samples::I32(interleave(&out.samples, &order, |v| v)),
-        lossless,
-        beyond,
-        dropped,
-    })
+    sound.source_rate = source_rate.unwrap_or(0);
+    // The coefficients for the primary channels, which may be in several sets.
+    let mut mixes: Vec<StereoMix> = Vec::new();
+    for header in list.iter().map(|set| &set.header).filter(|h| h.active) {
+        let (Some(kind), Some(mask)) = (header.downmix_kind, header.speakers) else {
+            continue;
+        };
+        let speakers = layout::from_single_mask(mask);
+        let row = |side: usize| header.downmix.get(side).map(|target| &target.gains[..]);
+        if let Some(mix) = stereo_mix(kind, &speakers, row) {
+            match mixes.iter_mut().find(|other| other.kind == kind) {
+                Some(other) => other.gains.extend(mix.gains),
+                None => mixes.push(mix),
+            }
+        }
+    }
+    if !mixes.is_empty() {
+        sound.controls.mixes = mixes;
+    }
+    let out = lossless::assemble(list, core.as_ref(), as_mix, joints)?;
+    sound.lossless = out.complete && (settled || !from_core) && !as_mix;
+    sound.speakers = out.speakers;
+    sound.planes = output::Planes::I32(out.samples);
+    sound.sample_rate = out.sample_rate;
+    sound.bits = out.bits;
+    Ok(sound)
 }
 
 #[cfg(test)]

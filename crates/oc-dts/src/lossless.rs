@@ -3,7 +3,7 @@
 
 use crate::bands::{self, Delays};
 use crate::subband::clip24;
-use crate::xll::{LowPart, Set, Target, UpperBand};
+use crate::xll::{LowPart, Mapping, Set, SetHeader, Target, HISTORY, MAX_CHANNELS};
 use crate::{layout, Error};
 
 /// Integer PCM of the core channels, as the lossless encoder had it.
@@ -14,162 +14,351 @@ pub struct CorePcm {
 }
 
 pub struct Output {
+    /// By the bits of Table 6-22, or 0 where the stream does not name one.
     pub speakers: Vec<u32>,
     pub samples: Vec<Vec<i32>>,
     pub sample_rate: u32,
     pub bits: u32,
+    /// These are the samples of the encoder, as far as the core is exact.
+    pub complete: bool,
 }
+
+/// How often the sampling frequency of a channel can be doubled.
+const STAGES: usize = 6;
 
 /// What joining the bands needs from the frame before, by channel.
 #[derive(Default)]
 pub struct Joints {
-    speakers: Vec<u32>,
-    delays: Vec<Delays>,
+    /// The channels that the delays are for: speaker and sampling frequency.
+    layout: Vec<(u32, u32)>,
+    delays: Vec<[Delays; STAGES]>,
     /// Channels whose history was compared with the delays, and how many of
     /// them were equal.
     #[cfg(test)]
     pub checked: (usize, usize),
 }
 
+/// The state that a frame says its first samples need.
+#[derive(Clone, Copy, PartialEq)]
+enum History {
+    Known(Delays),
+    /// The frame has that of the mix in the channel, not of the channel.
+    OfMix,
+    /// The channel has one band.
+    None,
+}
+
 impl Joints {
-    /// Makes the delays fit a frame. At the start of a stream or after a gap
-    /// they come from `history`, which every frame has. For a channel with a mix
-    /// the frame has those of the mix instead, given as `None`, and the delays
-    /// start from zero. Returns whether all are known.
-    fn prepare(&mut self, speakers: &[u32], history: Vec<Option<Delays>>) -> bool {
-        if self.speakers == speakers {
+    /// Makes the delays fit a frame. At the start of a stream or after a gap they
+    /// come from `history`, which every frame has, or start from zero. Returns
+    /// whether all are known.
+    fn prepare(&mut self, layout: Vec<(u32, u32)>, history: &[History]) -> bool {
+        if self.layout == layout {
             #[cfg(test)]
             for (history, delays) in history.iter().zip(&self.delays) {
-                self.checked.0 += history.is_some() as usize;
-                self.checked.1 += (history.as_ref() == Some(delays)) as usize;
+                self.checked.0 += matches!(history, History::Known(_)) as usize;
+                self.checked.1 += (*history == History::Known(delays[0])) as usize;
             }
             return true;
         }
-        self.speakers = speakers.to_vec();
-        let known = history.iter().all(Option::is_some);
-        self.delays = history.into_iter().map(Option::unwrap_or_default).collect();
-        known
+        self.layout = layout;
+        let first = |history: &History| {
+            let mut delays = [[0; HISTORY]; STAGES];
+            if let History::Known(known) = history {
+                delays[0] = *known;
+            }
+            delays
+        };
+        self.delays = history.iter().map(first).collect();
+        !history.contains(&History::OfMix)
     }
 }
 
-/// Puts the channel sets of a frame together, and the two frequency bands if
-/// all sets have them. Sets that replace another one and are not active are
-/// left out. Also returns whether nothing is missing that the stream has.
+/// A channel in one frequency band.
+struct Channel {
+    speaker: u32,
+    sample_rate: u32,
+    samples: Vec<i32>,
+}
+
+/// Puts the channel sets of a frame together, and the two frequency bands. Sets
+/// that replace another one and are not active are left out. With `as_mix` those
+/// at the end that the others have a mix of are left out, too, and the mix stays.
 pub fn assemble(
     sets: Vec<Set>,
     core: Option<&CorePcm>,
+    as_mix: bool,
     joints: &mut Joints,
-) -> Result<(Output, bool), Error> {
+) -> Result<Output, Error> {
     let mut sets: Vec<Set> = sets.into_iter().filter(|set| set.header.active).collect();
-    let single = sets.iter().all(|set| set.header.bands() == 1);
-    let upper: Option<Vec<UpperBand>> = sets.iter_mut().map(|set| set.upper.take()).collect();
-    let Some(upper) = upper.filter(|upper| !upper.is_empty()) else {
-        *joints = Joints::default();
-        let mut out = assemble_band(sets, core)?;
-        limit(&mut out);
-        return Ok((out, single));
-    };
-    let mut history: Vec<Option<Delays>> = Vec::new();
-    let upper = sets
-        .iter()
-        .zip(upper)
-        .map(|(set, upper)| {
-            if set.header.is_mixed_in() {
-                let targets = set.header.downmix.len();
-                history.iter_mut().take(targets).for_each(|v| *v = None);
-            }
-            history.extend(upper.history.into_iter().map(Some));
-            Set {
-                header: set.header.of_upper_band(),
-                low: vec![LowPart::default(); set.header.channels],
-                samples: upper.samples,
-                upper: None,
-            }
-        })
-        .collect();
-    let mut out = assemble_band(sets, core)?;
-    let upper = assemble_band(upper, None)?;
-    let known = joints.prepare(&out.speakers, history);
-    let channels = out.samples.iter_mut().zip(upper.samples);
-    for ((low, high), delays) in channels.zip(&mut joints.delays) {
-        *low = bands::join(std::mem::take(low), high, delays);
-    }
-    out.sample_rate *= 2;
-    limit(&mut out);
-    Ok((out, known))
-}
-
-fn limit(out: &mut Output) {
-    let limit = 1 << (out.bits - 1);
-    for v in out.samples.iter_mut().flatten() {
-        *v = (*v).clamp(-limit, limit - 1);
-    }
-}
-
-fn assemble_band(mut sets: Vec<Set>, core: Option<&CorePcm>) -> Result<Output, Error> {
-    let Some(first) = sets.first() else {
+    if sets.is_empty() {
         return Err(Error::Malformed("XLL frame without an active channel set"));
+    }
+    let widest = |of: fn(&SetHeader) -> u32| sets.iter().map(|set| of(&set.header)).max();
+    let bits = widest(|header| header.width).unwrap_or(24);
+    let resolution = widest(|header| header.resolution).unwrap_or(24);
+    let mut complete = sets
+        .iter()
+        .all(|set| set.header.bands() <= 2 && !set.header.interpolated);
+    let mixed_in = sets.iter().rev().take_while(|set| set.header.is_mixed_in());
+    let kept = match as_mix {
+        true => (sets.len() - mixed_in.count()).max(1),
+        false => sets.len(),
     };
-    let rate = first.header.band_rate();
-    let bits = sets.iter().map(|set| set.header.width).max().unwrap_or(24);
+    let mappings: Vec<_> = sets[..kept]
+        .iter()
+        .map(|set| (set.header.channels, set.header.mapping.clone()))
+        .collect();
+
+    let mut history = Vec::new();
+    let upper = sets.iter_mut().enumerate().map(|(n, set)| {
+        let header = set.header.of_upper_band();
+        let channels = header.channels;
+        let samples = match set.upper.take() {
+            Some(band) => {
+                if set.header.is_mixed_in() && n < kept {
+                    let targets = history.iter_mut().take(header.downmix.len());
+                    targets.for_each(|v| *v = History::OfMix);
+                }
+                history.extend(band.history.into_iter().map(History::Known));
+                band.samples
+            }
+            None => {
+                history.extend(vec![History::None; channels]);
+                vec![Vec::new(); channels]
+            }
+        };
+        Set {
+            header,
+            low: vec![LowPart::default(); channels],
+            samples,
+            upper: None,
+        }
+    });
+    let upper: Vec<Set> = upper.collect();
+    let mut channels = assemble_band(sets, kept, resolution, core)?;
+    let upper = assemble_band(upper, kept, resolution, None)?;
+    history.truncate(channels.len());
+
+    let rate_of = |(low, high): (&Channel, &Channel)| {
+        let bands = 1 + !high.samples.is_empty() as u32;
+        low.sample_rate * bands
+    };
+    let rates: Vec<u32> = channels.iter().zip(&upper).map(rate_of).collect();
+    let sample_rate = rates.iter().copied().max().unwrap_or(0);
+    let is_power =
+        |rate: u32| rate > 0 && sample_rate % rate == 0 && (sample_rate / rate).is_power_of_two();
+    if !rates.iter().copied().all(is_power) {
+        return Err(Error::Unsupported(
+            "XLL channel sets whose sampling frequencies do not double",
+        ));
+    }
+    if channels
+        .iter()
+        .all(|channel| channel.sample_rate == sample_rate)
+    {
+        *joints = Joints::default();
+    } else {
+        let layout = channels.iter().map(|c| (c.speaker, c.sample_rate));
+        complete &= joints.prepare(layout.collect(), &history);
+        // What has a lower sampling frequency is the lower band of a signal with
+        // nothing in the upper one.
+        complete &= rates.iter().all(|&rate| rate == sample_rate);
+        for ((low, high), delays) in channels.iter_mut().zip(upper).zip(&mut joints.delays) {
+            let mut high = high.samples;
+            for delays in delays {
+                if low.sample_rate == sample_rate {
+                    break;
+                }
+                high.resize(low.samples.len(), 0);
+                low.samples = bands::join(std::mem::take(&mut low.samples), high, delays);
+                low.sample_rate *= 2;
+                high = Vec::new();
+            }
+        }
+    }
+    let length = channels[0].samples.len();
+    if channels
+        .iter()
+        .any(|channel| channel.samples.len() != length)
+    {
+        return Err(Error::Malformed("XLL channel sets of different lengths"));
+    }
+
+    let limit = 1i64 << (resolution - 1);
+    for v in channels.iter_mut().flat_map(|channel| &mut channel.samples) {
+        *v = (i64::from(*v).clamp(-limit, limit - 1) << (bits - resolution)) as i32;
+    }
     let mut out = Output {
-        speakers: Vec::new(),
-        samples: Vec::new(),
-        sample_rate: rate,
+        speakers: channels.iter().map(|channel| channel.speaker).collect(),
+        samples: channels
+            .into_iter()
+            .map(|channel| channel.samples)
+            .collect(),
+        sample_rate,
         bits,
+        complete,
     };
+    if mappings.iter().any(|(_, mapping)| mapping.is_some()) {
+        let feeds = |(count, mapping): &(usize, Option<Mapping>)| {
+            mapping
+                .as_ref()
+                .map_or(*count, |mapping| mapping.gains.len())
+        };
+        if mappings.iter().map(feeds).sum::<usize>() > MAX_CHANNELS {
+            return Err(Error::Unsupported("more than 256 loudspeakers"));
+        }
+        map_to_speakers(&mut out, &mappings);
+    }
+    Ok(out)
+}
+
+/// The scales in Q15 that leave room for the sets `left_out` in the channels of
+/// `kept`. The mix of them is here at the level of the source.
+fn scales_for(left_out: &[Set], kept: &[Set]) -> Vec<i64> {
+    let count = kept.iter().map(|set| set.header.channels).sum();
+    let mut scales = vec![1 << 15; count];
+    for set in left_out.iter().filter(|set| set.header.is_mixed_in()) {
+        for (scale, target) in scales.iter_mut().zip(&set.header.downmix) {
+            let sign = if target.negative { -1 } else { 1 };
+            *scale = product(*scale, sign * target.scale, 15);
+        }
+    }
+    scales
+}
+
+/// Makes loudspeaker feeds of the sets that have a [`Mapping`]. Feeds of several
+/// sets for the same place are added.
+fn map_to_speakers(out: &mut Output, mappings: &[(usize, Option<Mapping>)]) {
+    let length = out.samples.first().map_or(0, Vec::len);
+    let mut feeds: Vec<(u32, Vec<f64>)> = Vec::new();
+    let mut first = 0;
+    for (channels, mapping) in mappings {
+        let sources = &out.samples[first..first + channels];
+        let named = &out.speakers[first..first + channels];
+        first += channels;
+        let (speakers, gains) = match mapping {
+            Some(mapping) => {
+                let speakers = mapping.speakers.map(layout::from_single_mask);
+                let unknown = || vec![0; mapping.gains.len()];
+                (speakers.unwrap_or_else(unknown), mapping.gains.clone())
+            }
+            None => {
+                let only = |ch: usize| (0..*channels).map(|n| f64::from(n == ch)).collect();
+                (named.to_vec(), (0..*channels).map(only).collect())
+            }
+        };
+        for (speaker, gains) in speakers.into_iter().zip(gains) {
+            let same = |(other, _): &(u32, Vec<f64>)| speaker != 0 && *other == speaker;
+            let at = feeds.iter().position(same).unwrap_or_else(|| {
+                feeds.push((speaker, vec![0.0; length]));
+                feeds.len() - 1
+            });
+            for (gain, source) in gains
+                .into_iter()
+                .zip(sources)
+                .filter(|(gain, _)| *gain != 0.0)
+            {
+                for (v, &s) in feeds[at].1.iter_mut().zip(source) {
+                    *v += f64::from(s) * gain;
+                }
+            }
+        }
+    }
+    let limit = f64::from(1u32 << (out.bits - 1));
+    let whole = |v: &f64| v.round().clamp(-limit, limit - 1.0) as i32;
+    out.speakers = feeds.iter().map(|feed| feed.0).collect();
+    out.samples = feeds
+        .iter()
+        .map(|feed| feed.1.iter().map(whole).collect())
+        .collect();
+    out.complete = false;
+}
+
+/// One band of the first `kept` sets, with samples of `resolution` bits. Narrower
+/// ones get zeros at the end: all have to be alike before a mix is taken out
+/// (clause 8.3.2, `pnBitWidthAdjPerCh`).
+fn assemble_band(
+    mut sets: Vec<Set>,
+    kept: usize,
+    resolution: u32,
+    core: Option<&CorePcm>,
+) -> Result<Vec<Channel>, Error> {
     let scales = core_scales(&sets);
     let gains = nested_gains(&sets);
-    for (set, gains) in sets.iter_mut().zip(gains) {
+    let mix_scales = scales_for(&sets[kept..], &sets[..kept]);
+    let mut out: Vec<Channel> = Vec::new();
+    for (set, gains) in sets.iter_mut().zip(gains).take(kept) {
         let header = &set.header;
-        if header.band_rate() != rate || header.interpolation != 1 {
-            return Err(Error::Unsupported(
-                "XLL channel sets with different sampling frequencies",
-            ));
-        }
-        if header.resolution != bits {
-            return Err(Error::Unsupported(
-                "XLL channel sets of different bit widths",
-            ));
-        }
+        let sample_rate = header.band_rate();
         let speakers = match header.speakers {
             Some(mask) => layout::from_single_mask(mask),
-            None => return Err(Error::Unsupported("XLL channels without a speaker mask")),
+            None if header.needs_core() => {
+                return Err(Error::Unsupported(
+                    "lossless residual without a speaker mask",
+                ))
+            }
+            None => vec![0; header.channels],
         };
         if speakers.len() != header.channels {
             return Err(Error::Malformed("XLL speaker mask"));
         }
         for (ch, samples) in set.samples.iter_mut().enumerate() {
             if header.independent >> ch & 1 == 0 {
-                let scale = scales[out.samples.len() + ch];
+                let scale = scales[out.len() + ch];
                 // The residual was taken after the low part, so the core is
                 // rounded to the width of the high part.
-                let shift = 24 - header.resolution + set.low[ch].shift;
-                add_core(samples, speakers[ch], scale, shift, rate, core)?;
+                let shift = 24 - header.resolution as i32 + set.low[ch].shift as i32;
+                add_core(samples, speakers[ch], scale, shift, sample_rate, core)?;
             }
             set.low[ch].append_to(samples);
+            let empty = resolution - header.resolution;
+            if empty > 0 {
+                samples.iter_mut().for_each(|v| *v = v.wrapping_shl(empty));
+            }
         }
         if header.is_mixed_in() {
-            if header.downmix.len() > out.samples.len() {
+            if header.downmix.len() > out.len() {
                 return Err(Error::Malformed("XLL downmix targets"));
             }
-            for (gains, samples) in gains.iter().zip(&mut out.samples) {
-                undo_downmix(samples, gains, &set.samples);
+            for (gains, target) in gains.iter().zip(&mut out) {
+                if target.sample_rate != sample_rate && gains.iter().any(|&gain| gain != 0) {
+                    return Err(Error::Unsupported(
+                        "XLL mix of channels with different sampling frequencies",
+                    ));
+                }
+                undo_downmix(&mut target.samples, gains, &set.samples);
             }
         }
-        out.speakers.extend(speakers);
-        out.samples.append(&mut set.samples);
+        let samples = std::mem::take(&mut set.samples).into_iter();
+        out.extend(
+            speakers
+                .into_iter()
+                .zip(samples)
+                .map(|(speaker, samples)| Channel {
+                    speaker,
+                    sample_rate,
+                    samples,
+                }),
+        );
+    }
+    for (channel, scale) in out.iter_mut().zip(mix_scales) {
+        if scale != 1 << 15 {
+            for v in &mut channel.samples {
+                *v = product(i64::from(*v), scale as i32, 15) as i32;
+            }
+        }
     }
     Ok(out)
 }
 
 /// Adds the core channel at the same place, multiplied by `scale` and
-/// rounded by `shift` bits.
+/// rounded by `shift` bits, which are less than 0 for more than the 24 of a core.
 fn add_core(
     samples: &mut [i32],
     speaker: u32,
     scale: CoreScale,
-    shift: u32,
+    shift: i32,
     rate: u32,
     core: Option<&CorePcm>,
 ) -> Result<(), Error> {
@@ -189,13 +378,14 @@ fn add_core(
             "lossless residual and core differ in length",
         ));
     }
+    let (up, shift) = ((-shift).max(0), shift.max(0));
     let half = (1 << shift) >> 1;
     for (v, &lossy) in samples.iter_mut().zip(lossy) {
         let mut lossy = (lossy as i64 * scale.factor + (1 << 15)) >> 16;
         if !scale.mixed {
             lossy = clip24(lossy) as i64;
         }
-        *v = v.wrapping_add(((lossy + half) >> shift) as i32);
+        *v = v.wrapping_add((((lossy << up) + half) >> shift) as i32);
     }
     Ok(())
 }

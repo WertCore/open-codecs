@@ -52,7 +52,8 @@ pub struct SetHeader {
     pub resolution: u32,
     pub width: u32,
     pub sample_rate: u32,
-    pub interpolation: u32,
+    /// The encoder made the samples from a lower sampling frequency.
+    pub interpolated: bool,
     pub replacement: u32,
     pub active: bool,
     pub primary: bool,
@@ -65,6 +66,8 @@ pub struct SetHeader {
     pub downmix: Vec<Target>,
     /// Speakers by the bits of Table 6-22.
     pub speakers: Option<u32>,
+    /// Loudspeaker feeds to make of channels that are none themselves.
+    pub mapping: Option<Mapping>,
     bands: Vec<Band>,
 }
 
@@ -83,11 +86,12 @@ impl SetHeader {
         self.embedded && !self.primary
     }
 
-    /// The header as it applies to frequency band 1, which never needs a core.
+    /// The header as it applies to frequency band 1, which never needs a core and
+    /// may not be there.
     pub fn of_upper_band(&self) -> SetHeader {
         SetHeader {
             independent: (1 << self.channels) - 1,
-            embedded: self.embedded && self.bands[1].mixed,
+            embedded: self.embedded && self.bands.get(1).is_some_and(|band| band.mixed),
             ..self.clone()
         }
     }
@@ -98,10 +102,21 @@ impl SetHeader {
     }
 }
 
+/// How channels that describe a sound field become loudspeaker feeds.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Mapping {
+    /// By the bits of Table 6-22, or `None` for positions in angles.
+    pub speakers: Option<u32>,
+    /// For each loudspeaker the gain of every channel.
+    pub gains: Vec<Vec<f64>>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Target {
     /// In Q15.
     pub scale: i32,
+    /// The channels were turned around for the mix.
+    pub negative: bool,
     /// In Q16.
     pub inverse_scale: i32,
     pub gains: Vec<i32>,
@@ -156,15 +171,15 @@ struct Header {
 /// 7.5.2), and a band has at most twice that sampling frequency (8.2.5).
 const MAX_SAMPLES: usize = 2 * 4096;
 
-/// Channels in a frame, as many as Table 6-22 has mask bits.
-const MAX_CHANNELS: usize = 32;
+/// Channels in a frame: an asset can have that many (`nuTotalNumChs`).
+pub const MAX_CHANNELS: usize = 256;
 
 /// Decodes a lossless frame. `speaker_feeds` repeats a flag of the asset
 /// descriptor that decides about fields of the set headers.
 ///
 /// Band 1 holds what lies above 48 kHz, for sampling frequencies up to 192 kHz.
-/// Frames with four bands give the first one alone, where the standard lets a
-/// decoder stop (clause 8.2.5).
+/// Frames with four bands give the first two, where the standard lets a
+/// decoder for 192 kHz stop (clause 8.2.5).
 pub fn decode(data: &[u8], speaker_feeds: bool) -> Result<Sets, Error> {
     let header = read_header(data)?;
     let data = data
@@ -184,7 +199,7 @@ pub fn decode(data: &[u8], speaker_feeds: bool) -> Result<Sets, Error> {
         let set = read_set_header(own, &header, &sets, speaker_feeds)?;
         let earlier: usize = sets.iter().map(|set| set.channels).sum();
         if earlier + set.channels > MAX_CHANNELS {
-            return Err(Error::Unsupported("XLL frames of more than 32 channels"));
+            return Err(Error::Unsupported("XLL frames of more than 256 channels"));
         }
         sets.push(set);
         position += size;
@@ -238,12 +253,11 @@ pub fn decode(data: &[u8], speaker_feeds: bool) -> Result<Sets, Error> {
         .collect::<Result<Vec<_>, Error>>()?;
     let body = &data[end..];
     let beyond = body.len() > used + 3;
-    // Frames with four bands stop at the first one.
     let after_first: usize = sets.len() * header.segments;
     let start = sizes[..after_first].iter().sum::<usize>();
     let read = |field| -> Result<_, Error> {
         let lower = read_band(0, body, &sizes, &sets, &lengths, &header, field)?;
-        if bands != 2 {
+        if bands < 2 {
             return Ok((lower, Vec::new()));
         }
         let (body, sizes) = (body.get(start..).unwrap_or(&[]), &sizes[after_first..]);
@@ -364,6 +378,9 @@ fn read_header(data: &[u8]) -> Result<Header, Error> {
     })
 }
 
+/// C, L, R, Ls, Rs and LFE in Table 6-22.
+const SURROUND: u32 = 0x3f;
+
 /// Codes 0, 1, 2, 3, ... stand for 0, -1, 1, -2, ...
 #[inline(always)]
 fn signed(code: u32) -> i32 {
@@ -384,11 +401,11 @@ fn read_set_header(
     let resolution = r.u(5)? + 1;
     let width = r.u(5)? + 1;
     let sample_rate = SAMPLE_RATES[r.u(4)? as usize];
-    let interpolation = 1 << r.u(2)?;
+    let interpolated = r.u(2)? > 0;
     let replacement = r.u(2)?;
     let active = replacement == 0 || r.flag()?;
-    if resolution > width || width > 24 {
-        return Err(Error::Unsupported("XLL samples of more than 24 bits"));
+    if resolution > width {
+        return Err(Error::Malformed("XLL sample width"));
     }
 
     let mut set = SetHeader {
@@ -397,7 +414,7 @@ fn read_set_header(
         resolution,
         width,
         sample_rate,
-        interpolation,
+        interpolated,
         replacement,
         active,
         primary: true,
@@ -406,6 +423,7 @@ fn read_set_header(
         embedded: false,
         downmix: Vec::new(),
         speakers: None,
+        mapping: None,
         bands: Vec::new(),
     };
     if speaker_feeds {
@@ -442,18 +460,33 @@ fn read_set_header(
         }
     } else if r.flag()? {
         let bits = 6 + 2 * r.u(3)?;
+        let one = 1i32 << (bits - 4);
         for _ in 0..r.u(2)? + 1 {
-            let active = r.u(channels as u32)?.count_ones();
-            let speakers = r.u(6)? + 1;
-            let has_mask = r.flag()?;
-            if has_mask {
-                r.skip(header.mask_bits)?;
-            }
-            for _ in 0..speakers {
-                if !has_mask {
+            let active = r.u(channels as u32)?;
+            let count = r.u(6)? as usize + 1;
+            let speakers = match r.flag()? {
+                true => Some(r.u(header.mask_bits)?),
+                false => None,
+            };
+            let mut gains = vec![vec![0.0; channels]; count];
+            for gains in &mut gains {
+                if speakers.is_none() {
                     r.skip(25)?;
                 }
-                r.skip(bits * active)?;
+                for (ch, gain) in gains.iter_mut().enumerate() {
+                    if active >> ch & 1 != 0 {
+                        let code = (r.u(bits)? << (32 - bits)) as i32 >> (32 - bits);
+                        *gain = f64::from(code) / f64::from(one);
+                    }
+                }
+            }
+            if speakers.is_some_and(|mask| mask.count_ones() as usize != count) {
+                return Err(Error::Malformed("XLL speaker mask"));
+            }
+            // One of the layouts is 5.1, which is the one to take.
+            let mapping = Mapping { speakers, gains };
+            if speakers == Some(SURROUND) || set.mapping.is_none() {
+                set.mapping = Some(mapping);
             }
         }
     }
@@ -541,9 +574,11 @@ fn read_target(r: &mut BitReader, channels: usize, primary: bool) -> Result<Targ
         .map(|_| downmix_coefficient(r.u(9)?).ok_or(Error::Malformed("XLL downmix coefficient")))
         .collect::<Result<Vec<_>, Error>>()?;
     // C.9 gives the scale a sign as well. The public stream with three channel
-    // sets has it negative and rebuilds its sources only when it is ignored.
+    // sets has it negative and rebuilds its sources only when it is ignored. It
+    // counts for who listens to the mix.
     Ok(Target {
         scale: tables::DOWNMIX[index - 1] as i32,
+        negative: code & 0x100 == 0,
         inverse_scale: inverse as i32,
         gains,
     })
