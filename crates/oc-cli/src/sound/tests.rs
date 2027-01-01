@@ -145,6 +145,18 @@ fn nothing_is_written_of_what_is_no_sound() {
 }
 
 #[test]
+fn sound_needs_a_sample_rate() {
+    let packet = packet();
+    let mut file = alac(&[&packet], 2, 0);
+    let rate = file.windows(4).position(|word| word == [0, 0, 0xac, 0x44]);
+    let rate = rate.unwrap();
+    file[rate..rate + 4].fill(0);
+    let (result, written) = convert("rate", &file, false);
+    assert!(result.unwrap_err().contains("sample rate"));
+    assert!(written.is_none());
+}
+
+#[test]
 fn of_a_file_that_was_cut_off_the_whole_packets_are_played() {
     let packet = packet();
     let file = alac(&[packet.as_slice(); 4], 8, 0);
