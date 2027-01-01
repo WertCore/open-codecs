@@ -209,8 +209,9 @@ fn many_streams_share_the_limit() {
     let mut reader = Reader::new(&file[..]).with_largest_packet(LIMIT);
     let (mut data, mut large) = (Vec::new(), 0);
     while reader.next_packet(&mut data).unwrap().is_some() {
-        let partial = reader.streams.iter().map(|s| s.partial.capacity());
-        assert!(partial.sum::<usize>() + reader.spare.capacity() <= LIMIT);
+        let held: usize = reader.streams.iter().map(|s| s.partial.chunks.len()).sum();
+        assert_eq!(held + reader.pool.free.len(), reader.pool.allocated);
+        assert!(reader.pool.allocated * CHUNK < LIMIT + CHUNK);
         assert!(reader.streams.len() <= MOST_STREAMS);
         large += (data.len() == 2 * 255 * 255 + 1) as u32;
     }
@@ -229,10 +230,42 @@ fn packets_of_one_stream_use_the_same_memory() {
     let mut reader = Reader::new(&file[..]);
     let mut data = Vec::new();
     reader.next_packet(&mut data).unwrap().unwrap();
-    let (spare, out) = (reader.spare.as_ptr(), data.as_ptr());
+    let (chunks, out) = (reader.pool.allocated, data.as_ptr());
     while reader.next_packet(&mut data).unwrap().is_some() {
-        assert_eq!((reader.spare.as_ptr(), data.as_ptr()), (spare, out));
+        assert_eq!((reader.pool.allocated, data.as_ptr()), (chunks, out));
     }
+}
+
+/// Two packets that grow in turn by a little, with almost no room left: what is
+/// there of them may not move.
+#[test]
+fn small_pages_of_two_large_packets() {
+    let (mut a, mut b) = (Writer::new(1), Writer::new(2));
+    let mut file = Vec::new();
+    for _ in 0..1000 {
+        file.extend(a.page(&[255], &[1; 255], -1, false));
+        file.extend(b.page(&[255], &[2; 255], -1, false));
+    }
+    file.extend(a.page(&[1], &[1], 1, true));
+    file.extend(b.page(&[1], &[2], 1, true));
+    let mut reader = Reader::new(&file[..]).with_largest_packet(2 * 255 * 1000 + CHUNK);
+    let mut places: [Vec<*const u8>; 2] = Default::default();
+    while reader.next_page().unwrap() {
+        if reader.segments == [1] {
+            break;
+        }
+        assert!(reader.next_of_page(&mut Vec::new()).is_none());
+        for (stream, places) in reader.streams.iter().zip(&mut places) {
+            let now = stream.partial.chunks.iter().map(|chunk| chunk.as_ptr());
+            let now: Vec<_> = now.collect();
+            assert!(now.starts_with(places));
+            *places = now;
+        }
+    }
+    assert_eq!(reader.pool.allocated, 2 * 255_000usize.div_ceil(CHUNK));
+    let (packets, damaged) = read(&file);
+    assert!(!damaged);
+    assert_eq!(contents(&packets), [&[1u8; 255_001][..], &[2; 255_001]]);
 }
 
 #[test]
