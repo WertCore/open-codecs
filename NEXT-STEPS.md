@@ -542,6 +542,51 @@ is a cost that is known. Take them up as features of their own.
 * `tests/dts.ps1` with PowerShell, the speed on a real x86_64 CPU, a second decoder to compare
   Master Audio with, and a real file with a `dtsc`, `dtsh`, `dtsl` or `dtse` entry.
 
+### FLAC (#69)
+
+`docs/details.md` has the details and comes with that PR. Everything in RFC 9639 decodes, so
+nothing of the format itself is open.
+
+**Can be done as it is**
+
+* **The player.** FLAC sound in `oc-player`, once the photos app (#37), which rewrites that
+  crate, is merged. `oc_flac::Reader::seek` and `oc_ogg::seek` are there for it.
+* **WAVE files over 4 GiB.** `ocaudio` ends with an error there, for every codec. `RF64` (EBU Tech
+  3306) has room for more. It belongs into the one place that writes the files of all codecs,
+  after the PRs that change it now.
+
+**Needs a machine**
+
+* `tests/flac.ps1` with PowerShell, and the speed on a real x86_64 CPU.
+
+### Opus and Ogg (#70)
+
+**Can be done as it is**
+
+* **The player.** Opus and Vorbis sound in `oc-player`, once the photos app is merged.
+* **MPEG-TS packet by packet.** `oc-ts` loads the whole file; the sound of Opus is already
+  written packet by packet. One reader in `oc-ts` helps every codec.
+* **SILK sample by sample like libopus at 48 kHz.** RFC 6716 (4.2.9) leaves the filter from
+  the rate of SILK to 48 kHz to the decoder, and ours is another one, 48 dB apart. To be
+  equal, its coefficients and integer steps would have to come from the source in the
+  appendix. That is a decision about ground rule 1, not a missing feature: the samples
+  before the filter are right, and all official vectors pass.
+* **Loudness tags.** `R128_TRACK_GAIN` and `R128_ALBUM_GAIN` are not applied, as in other
+  decoders. They could be an option, off by default.
+
+**Needs a description or a file first**
+
+* **Opus in CAF with more than two channels.** No text says where the mapping of the
+  channels would be, and CoreAudio refuses such files.
+* **The final text of Opus in MPEG-TS.** Only the draft 0.1.3 is public; the files of FFmpeg
+  follow it.
+* **A real file with mapping family 3** (ambisonics with a matrix). It decodes, but no
+  encoder here writes it, so it is only tested against the formulas of RFC 8486.
+
+**Needs a machine**
+
+* `tests/opus.ps1` with PowerShell, and the speed on a real x86_64 CPU.
+
 ## Definition of done for each item
 
 * Feature works, or the specific unsupported case fails with a precise error.
