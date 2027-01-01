@@ -35,7 +35,7 @@ fn marker_at(data: &[u8], marker: u8) -> usize {
 
 /// The markers of a frame the decoder must refuse: just enough of a frame
 /// header for the refusal to have a reason.
-fn refused(marker: u8, precision: u8, components: &[(u8, u8)], extra: &[u8]) -> Vec<u8> {
+fn refused(marker: u8, precision: u8, components: &[(u8, u8)]) -> Vec<u8> {
     let mut out = vec![0xFF, 0xD8];
     let quant = std::iter::once(0u8)
         .chain(std::iter::repeat(16u8).take(64))
@@ -49,7 +49,6 @@ fn refused(marker: u8, precision: u8, components: &[(u8, u8)], extra: &[u8]) -> 
         frame.extend([index as u8 + 1, h << 4 | v, 0]);
     }
     segment(&mut out, marker, &frame);
-    out.extend(extra);
     // One Huffman table of each class, then a scan over every component.
     let mut dc = vec![0u8];
     dc.extend(dc_luma().counts);
@@ -73,48 +72,6 @@ fn segment(out: &mut Vec<u8>, marker: u8, payload: &[u8]) {
     out.extend([0xFF, marker]);
     out.extend((payload.len() as u16 + 2).to_be_bytes());
     out.extend(payload);
-}
-
-/// The arithmetic conditioning tables a DAC segment states before an
-/// arithmetic scan (T.81 G.1.2).
-fn dac() -> Vec<u8> {
-    let mut payload = Vec::new();
-    for class in [0u8, 1] {
-        for table in 0..5u8 {
-            payload.push(class << 4 | table);
-            let mut values = vec![0u8; 63];
-            values[0] = 5;
-            payload.extend(values);
-        }
-    }
-    let mut out = Vec::new();
-    segment(&mut out, 0xCC, &payload);
-    out
-}
-
-/// The frame with its first quantization table stated in 16 bits (`Pq = 1`),
-/// which T.81 allows and no 8-bit frame has any use for.
-fn sixteen_bit_quant(frame: &[u8]) -> Vec<u8> {
-    let dqt = marker_at(frame, 0xDB);
-    let length = u16::from_be_bytes([frame[dqt + 2], frame[dqt + 3]]) as usize;
-    let table = &frame[dqt + 5..dqt + 4 + length];
-    let mut payload = vec![0x10u8];
-    for &value in table {
-        payload.extend((u16::from(value) * 257).to_be_bytes());
-    }
-    let mut out = frame[..dqt].to_vec();
-    segment(&mut out, 0xDB, &payload);
-    out.extend_from_slice(&frame[dqt + 4 + length..]);
-    out
-}
-
-/// The frame with its height changed to 0, which T.81 B.2.3 lets a DNL
-/// marker state later.
-fn height_zero(frame: &[u8]) -> Vec<u8> {
-    let mut out = frame.to_vec();
-    let sof = marker_at(&out, 0xC0);
-    out[sof + 5..sof + 7].copy_from_slice(&0u16.to_be_bytes());
-    out
 }
 
 fn write(out: &Path, name: &str, data: &[u8]) -> std::io::Result<()> {
@@ -215,20 +172,9 @@ fn main() -> ExitCode {
     files.push(("thumbnail.jpg", photo));
 
     // What every decoder must refuse, by name.
-    refused_files.push(("progressive.jpg", refused(0xC2, 8, &three, &[])));
-    refused_files.push(("arithmetic.jpg", refused(0xC9, 8, &three, &dac())));
-    refused_files.push(("lossless.jpg", refused(0xC3, 8, &three, &[])));
-    refused_files.push(("differential.jpg", refused(0xC5, 8, &three, &[])));
-    refused_files.push(("arithmetic_lossless.jpg", refused(0xCB, 8, &three, &dac())));
-    refused_files.push(("12bit.jpg", refused(0xC0, 12, &three, &[])));
-    refused_files.push(("cmyk.jpg", refused(0xC0, 8, &[three[0], three[1], three[2], (1, 1)], &[])));
-    refused_files.push(("jpegls.jpg", refused(0xF7, 8, &three, &[])));
-    refused_files.push(("height_by_dnl.jpg", height_zero(&refused(0xC0, 8, &three, &[]))));
-    refused_files.push(("16bit_quant.jpg", sixteen_bit_quant(&whole)));
-    // RGB by the Adobe transform, and YCCK on three components.
-    let mut rgb = pattern(16, 16, &three, 16);
-    rgb.adobe = Some(0);
-    refused_files.push(("rgb_adobe.jpg", encode(&rgb)));
+    refused_files.push(("differential.jpg", refused(0xC5, 8, &three)));
+    refused_files.push(("jpegls.jpg", refused(0xF7, 8, &three)));
+    // YCCK on three components.
     let mut ycck = pattern(16, 16, &three, 17);
     ycck.adobe = Some(2);
     refused_files.push(("ycck_three_components.jpg", encode(&ycck)));

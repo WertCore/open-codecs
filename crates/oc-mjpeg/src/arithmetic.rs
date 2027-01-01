@@ -1,0 +1,251 @@
+//! The binary arithmetic decoder of T.81 D.2, and the decision trees that the
+//! processes with arithmetic coding share: magnitudes (F.1.4.3) and the
+//! difference of a DC coefficient or a sample (F.1.4.4.1).
+
+use crate::error::{Error, Result};
+
+/// Table D.3: `Qe`, the next index after a less and a more probable symbol, and
+/// whether the sense of the more probable one turns over.
+#[rustfmt::skip]
+const ESTIMATES: [(u16, u8, u8, u8); 113] = [
+    (0x5A1D, 1, 1, 1), (0x2586, 14, 2, 0), (0x1114, 16, 3, 0), (0x080B, 18, 4, 0), (0x03D8, 20, 5, 0),
+    (0x01DA, 23, 6, 0), (0x00E5, 25, 7, 0), (0x006F, 28, 8, 0), (0x0036, 30, 9, 0), (0x001A, 33, 10, 0),
+    (0x000D, 35, 11, 0), (0x0006, 9, 12, 0), (0x0003, 10, 13, 0), (0x0001, 12, 13, 0), (0x5A7F, 15, 15, 1),
+    (0x3F25, 36, 16, 0), (0x2CF2, 38, 17, 0), (0x207C, 39, 18, 0), (0x17B9, 40, 19, 0), (0x1182, 42, 20, 0),
+    (0x0CEF, 43, 21, 0), (0x09A1, 45, 22, 0), (0x072F, 46, 23, 0), (0x055C, 48, 24, 0), (0x0406, 49, 25, 0),
+    (0x0303, 51, 26, 0), (0x0240, 52, 27, 0), (0x01B1, 54, 28, 0), (0x0144, 56, 29, 0), (0x00F5, 57, 30, 0),
+    (0x00B7, 59, 31, 0), (0x008A, 60, 32, 0), (0x0068, 62, 33, 0), (0x004E, 63, 34, 0), (0x003B, 32, 35, 0),
+    (0x002C, 33, 9, 0), (0x5AE1, 37, 37, 1), (0x484C, 64, 38, 0), (0x3A0D, 65, 39, 0), (0x2EF1, 67, 40, 0),
+    (0x261F, 68, 41, 0), (0x1F33, 69, 42, 0), (0x19A8, 70, 43, 0), (0x1518, 72, 44, 0), (0x1177, 73, 45, 0),
+    (0x0E74, 74, 46, 0), (0x0BFB, 75, 47, 0), (0x09F8, 77, 48, 0), (0x0861, 78, 49, 0), (0x0706, 79, 50, 0),
+    (0x05CD, 48, 51, 0), (0x04DE, 50, 52, 0), (0x040F, 50, 53, 0), (0x0363, 51, 54, 0), (0x02D4, 52, 55, 0),
+    (0x025C, 53, 56, 0), (0x01F8, 54, 57, 0), (0x01A4, 55, 58, 0), (0x0160, 56, 59, 0), (0x0125, 57, 60, 0),
+    (0x00F6, 58, 61, 0), (0x00CB, 59, 62, 0), (0x00AB, 61, 63, 0), (0x008F, 61, 32, 0), (0x5B12, 65, 65, 1),
+    (0x4D04, 80, 66, 0), (0x412C, 81, 67, 0), (0x37D8, 82, 68, 0), (0x2FE8, 83, 69, 0), (0x293C, 84, 70, 0),
+    (0x2379, 86, 71, 0), (0x1EDF, 87, 72, 0), (0x1AA9, 87, 73, 0), (0x174E, 72, 74, 0), (0x1424, 72, 75, 0),
+    (0x119C, 74, 76, 0), (0x0F6B, 74, 77, 0), (0x0D51, 75, 78, 0), (0x0BB6, 77, 79, 0), (0x0A40, 77, 48, 0),
+    (0x5832, 80, 81, 1), (0x4D1C, 88, 82, 0), (0x438E, 89, 83, 0), (0x3BDD, 90, 84, 0), (0x34EE, 91, 85, 0),
+    (0x2EAE, 92, 86, 0), (0x299A, 93, 87, 0), (0x2516, 86, 71, 0), (0x5570, 88, 89, 1), (0x4CA9, 95, 90, 0),
+    (0x44D9, 96, 91, 0), (0x3E22, 97, 92, 0), (0x3824, 99, 93, 0), (0x32B4, 99, 94, 0), (0x2E17, 93, 86, 0),
+    (0x56A8, 95, 96, 1), (0x4F46, 101, 97, 0), (0x47E5, 102, 98, 0), (0x41CF, 103, 99, 0), (0x3C3D, 104, 100, 0),
+    (0x375E, 99, 93, 0), (0x5231, 105, 102, 0), (0x4C0F, 106, 103, 0), (0x4639, 107, 104, 0), (0x415E, 103, 99, 0),
+    (0x5627, 105, 106, 1), (0x50E7, 108, 107, 0), (0x4B85, 109, 103, 0), (0x5597, 110, 109, 0), (0x504F, 111, 107, 0),
+    (0x5A10, 110, 111, 1), (0x5522, 112, 109, 0), (0x59EB, 112, 111, 1),
+];
+
+/// The state of one context: an index into Table D.3, and the more probable
+/// symbol in the top bit.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Bin(u8);
+
+/// Decodes decisions from an entropy-coded segment without its stuffing.
+pub(crate) struct Decoder<'a> {
+    data: &'a [u8],
+    /// Interval `A`, and the code register `C` with its bits that are still to
+    /// be used below the 16 of `Cx`.
+    interval: u32,
+    code: u64,
+    /// Bits of `code` below `Cx`.
+    spare: u32,
+}
+
+impl<'a> Decoder<'a> {
+    /// D.2.7. What `data` does not have reads as zero (D.1.8).
+    pub fn new(data: &'a [u8]) -> Decoder<'a> {
+        let mut decoder = Decoder { data, interval: 0x10000, code: 0, spare: 0 };
+        decoder.fill(4);
+        decoder.spare = 16;
+        decoder
+    }
+
+    fn fill(&mut self, bytes: usize) {
+        for _ in 0..bytes {
+            let byte = match self.data.split_first() {
+                Some((&byte, rest)) => {
+                    self.data = rest;
+                    byte
+                }
+                None => 0,
+            };
+            self.code = self.code << 8 | u64::from(byte);
+            self.spare += 8;
+        }
+    }
+
+    /// Decode(S) of D.2.4.
+    #[inline]
+    pub fn decide(&mut self, bin: &mut Bin) -> bool {
+        let (qe, lps, mps, switch) = ESTIMATES[usize::from(bin.0 & 0x7F)];
+        let (qe, sense) = (u32::from(qe), bin.0 & 0x80);
+        self.interval -= qe;
+        let low = u64::from(self.interval) << self.spare;
+        // The lower part of the interval is that of the more probable symbol,
+        // unless it has become the smaller one.
+        let exchange = self.interval < qe;
+        let likely = if self.code < low {
+            if self.interval >= 0x8000 {
+                return sense != 0;
+            }
+            !exchange
+        } else {
+            self.code -= low;
+            self.interval = qe;
+            exchange
+        };
+        let symbol = if likely {
+            bin.0 = mps | sense;
+            sense
+        } else {
+            bin.0 = lps | (sense ^ switch << 7);
+            sense ^ 0x80
+        };
+        let shift = self.interval.leading_zeros() - 16;
+        self.interval <<= shift;
+        if self.spare < shift {
+            self.fill(4);
+        }
+        self.spare -= shift;
+        symbol != 0
+    }
+
+    /// A decision with the fixed estimate of about one half, as for the signs
+    /// of AC coefficients (F.1.4.4.2).
+    #[inline]
+    pub fn decide_evenly(&mut self) -> bool {
+        self.decide(&mut Bin::default())
+    }
+
+    /// Decode_log2_Sz and Decode_Sz_bits of F.2.4.1, for a magnitude that is
+    /// not one: `first` is the bin of `Sz < 2`, `second` that of `Sz < 4` and
+    /// the first of 14 in a row, with those of the bits 14 further. Returns
+    /// the magnitude less one.
+    fn magnitude(&mut self, bins: &mut [Bin], first: usize, second: usize) -> Result<u32> {
+        let mut bound = 1u32;
+        let mut at = first;
+        while self.decide(&mut bins[at]) {
+            bound <<= 1;
+            // 2^15 is the largest bound there is a bin for.
+            if bound == 1 << 15 {
+                return Err(Error::Malformed("arithmetic-coded magnitude above 15 bits"));
+            }
+            at = if bound == 2 { second } else { at + 1 };
+        }
+        let mut size = bound;
+        // None of the bits of 1 is coded, and only one bin has the others.
+        let bits = at + 14;
+        let mut mask = bound >> 1;
+        while mask != 0 {
+            if self.decide(&mut bins[bits]) {
+                size |= mask;
+            }
+            mask >>= 1;
+        }
+        Ok(size)
+    }
+}
+
+/// How a difference is classified for the contexts of the next ones: zero,
+/// small positive, small negative, large positive or large negative, by the
+/// bounds `L` and `U` (F.1.4.4.1.2).
+pub(crate) fn classify(difference: i32, (lower, upper): (u8, u8)) -> usize {
+    let size = difference.unsigned_abs();
+    if size <= (1u32 << lower) >> 1 {
+        0
+    } else {
+        1 + usize::from(difference < 0) + 2 * usize::from(size > 1 << upper)
+    }
+}
+
+/// Decodes a difference (Figure F.19 and after): `context` is the first of four
+/// bins for its first decisions, `magnitude` the first of 29 for its size.
+pub(crate) fn difference(
+    decoder: &mut Decoder,
+    bins: &mut [Bin],
+    context: usize,
+    magnitude: usize,
+) -> Result<i32> {
+    if !decoder.decide(&mut bins[context]) {
+        return Ok(0);
+    }
+    let negative = decoder.decide(&mut bins[context + 1]);
+    let size = match decoder.decide(&mut bins[context + 2 + usize::from(negative)]) {
+        false => 0,
+        true => decoder.magnitude(bins, magnitude, magnitude + 1)?,
+    };
+    let value = size as i32 + 1;
+    Ok(if negative { -value } else { value })
+}
+
+/// The statistics areas of the DCT processes, by table number: Table F.4 and
+/// Table F.5 or G.2.
+pub(crate) struct Statistics {
+    dc: [[Bin; 49]; 4],
+    pub ac: [[Bin; AC_BINS]; 4],
+}
+
+impl Default for Statistics {
+    fn default() -> Statistics {
+        Statistics {
+            dc: [[Bin::default(); 49]; 4],
+            ac: [[Bin::default(); AC_BINS]; 4],
+        }
+    }
+}
+
+impl Statistics {
+    /// The next DC value of a component with this table and these bounds.
+    /// `last` has the one before, modulo 2^16, and its difference.
+    pub fn dc(
+        &mut self,
+        decoder: &mut Decoder,
+        table: usize,
+        bounds: (u8, u8),
+        last: &mut (i32, i32),
+    ) -> Result<i32> {
+        let context = 4 * classify(last.1, bounds);
+        let difference = difference(decoder, &mut self.dc[table], context, 20)?;
+        *last = (i32::from((last.0 + difference) as i16), difference);
+        Ok(last.0)
+    }
+}
+
+/// Bins of Table F.5: three for each `K` from 1, and two sets of 28 for sizes.
+pub(crate) const AC_BINS: usize = 245;
+
+/// Decodes the coefficients `first..=last` of a block (Figure F.20) in zig-zag
+/// order, and hands over each that is not zero. `kx` separates the two sets of
+/// bins for the sizes.
+pub(crate) fn coefficients(
+    decoder: &mut Decoder,
+    bins: &mut [Bin; AC_BINS],
+    (first, last): (usize, usize),
+    kx: u8,
+    mut put: impl FnMut(usize, i32),
+) -> Result<()> {
+    let mut k = first;
+    while k <= last {
+        if decoder.decide(&mut bins[3 * (k - 1)]) {
+            return Ok(());
+        }
+        while !decoder.decide(&mut bins[3 * (k - 1) + 1]) {
+            k += 1;
+            if k > last {
+                return Err(Error::Malformed("AC coefficient index beyond the band"));
+            }
+        }
+        let negative = decoder.decide_evenly();
+        // One bin serves both `Sz < 1` and `Sz < 2`.
+        let at = 3 * (k - 1) + 2;
+        let size = match decoder.decide(&mut bins[at]) {
+            false => 0,
+            true => {
+                let second = if k <= usize::from(kx) { 189 } else { 217 };
+                decoder.magnitude(bins, at, second)?
+            }
+        };
+        let value = size as i32 + 1;
+        put(k, if negative { -value } else { value });
+        k += 1;
+    }
+    Ok(())
+}

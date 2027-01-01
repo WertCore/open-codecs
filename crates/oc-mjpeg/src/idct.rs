@@ -55,12 +55,23 @@ const BETA: Pair = Pair(1.9615705608064609, -1.7476355277315217e-18);
 /// by natural index (`vertical * 8 + horizontal`), `out` the samples in
 /// raster order.
 pub(crate) fn inverse(coef: &[i32; 64], out: &mut [u8; 64]) {
+    inverse_around::<128>(coef, |at, sample| out[at] = sample as u8);
+}
+
+/// [`inverse`] for samples of twelve bits.
+pub(crate) fn inverse_12(coef: &[i32; 64], out: &mut [u16; 64]) {
+    inverse_around::<2048>(coef, |at, sample| out[at] = sample);
+}
+
+/// The transform with a level shift of `LEVEL`, half of the range.
+#[inline(always)]
+fn inverse_around<const LEVEL: i32>(coef: &[i32; 64], mut put: impl FnMut(usize, u16)) {
     if coef
         .iter()
         .enumerate()
         .all(|(index, &value)| value == 0 || RATIONAL.contains(&index))
     {
-        inverse_rational(coef, out);
+        inverse_rational::<LEVEL>(coef, put);
         return;
     }
     let largest = coef.iter().fold(0u32, |largest, &value| {
@@ -88,11 +99,12 @@ pub(crate) fn inverse(coef: &[i32; 64], out: &mut [u8; 64]) {
         }
         let samples = inverse_1d(column);
         for (y, &value) in samples.iter().enumerate() {
-            out[y * 8 + x] = if near_tie(value, bound) {
-                exact(coef, x, y, value)
+            let sample = if near_tie(value, bound) {
+                exact::<LEVEL>(coef, x, y, value)
             } else {
-                sample(value)
+                sample::<LEVEL>(value)
             };
+            put(y * 8 + x, sample);
         }
     }
 }
@@ -132,14 +144,15 @@ fn inverse_1d(input: [f64; 8]) -> [f64; 8] {
 
 /// Level shift and clamp of A.3.3, with the rounding to nearest, ties up.
 #[inline]
-fn sample(value: f64) -> u8 {
-    let rounded = (value + 128.5).floor();
+fn sample<const LEVEL: i32>(value: f64) -> u16 {
+    let rounded = (value + f64::from(LEVEL) + 0.5).floor();
+    let largest = f64::from(2 * LEVEL - 1);
     if rounded <= 0.0 {
         0
-    } else if rounded >= 255.0 {
-        255
+    } else if rounded >= largest {
+        largest as u16
     } else {
-        rounded as u8
+        rounded as u16
     }
 }
 
@@ -154,22 +167,22 @@ fn near_tie(value: f64, bound: f64) -> bool {
 
 /// The exact sample at `x`, `y` of a block whose double precision sum
 /// `value` lies close to a half ([`near_tie`]).
-pub(crate) fn exact(coef: &[i32; 64], x: usize, y: usize, value: f64) -> u8 {
+pub(crate) fn exact<const LEVEL: i32>(coef: &[i32; 64], x: usize, y: usize, value: f64) -> u16 {
     // The integer the shifted sum is nearest to: the sample is that or one
     // below, according to which side of it the exact sum lies on.
-    let shifted = value + 128.5;
+    let shifted = value + f64::from(LEVEL) + 0.5;
     let floor = shifted.floor();
     let boundary = if shifted - floor < 0.5 { floor } else { floor + 1.0 };
     // 64 times the distance of the shifted sum from the boundary: the
-    // shift by 128 1/2 is 64 * 128 + 32.
+    // shift by LEVEL and a half is 64 LEVEL + 32.
     let mut distance = polynomial(coef, x, y);
-    distance[0] += 8224 - 64 * boundary as i64;
+    distance[0] += i64::from(64 * LEVEL + 32) - 64 * boundary as i64;
     let rounded = if sign(&distance, shifted >= boundary) >= 0 {
         boundary
     } else {
         boundary - 1.0
     };
-    rounded.clamp(0.0, 255.0) as u8
+    rounded.clamp(0.0, f64::from(2 * LEVEL - 1)) as u16
 }
 
 /// A polynomial in `beta = 2 cos(pi/16)` of degree at most seven, by power.
@@ -392,14 +405,15 @@ fn sign4(n: usize) -> i32 {
 /// on `x` and `y` only through the signs of `cos((2x+1) pi/4)` and
 /// `cos((2y+1) pi/4)`, so the block has four values at most, and one when
 /// only the DC coefficient is coded, which is most of a picture's blocks.
-fn inverse_rational(coef: &[i32; 64], out: &mut [u8; 64]) {
-    let (dc, horizontal, vertical, corner) = (coef[0], coef[4], coef[32], coef[36]);
-    let eighth = |sx: i32, sy: i32| {
+fn inverse_rational<const LEVEL: i32>(coef: &[i32; 64], mut put: impl FnMut(usize, u16)) {
+    let [dc, horizontal, vertical, corner] = [0, 4, 32, 36].map(|at| i64::from(coef[at]));
+    let eighth = |sx: i64, sy: i64| {
         let sum = dc + sx * horizontal + sy * vertical + sx * sy * corner;
-        (((sum + 4) >> 3) + 128).clamp(0, 255) as u8
+        (((sum + 4) >> 3) + i64::from(LEVEL)).clamp(0, i64::from(2 * LEVEL - 1)) as u16
     };
     if horizontal == 0 && vertical == 0 && corner == 0 {
-        out.fill(eighth(1, 1));
+        let sample = eighth(1, 1);
+        (0..64).for_each(|at| put(at, sample));
         return;
     }
     // Indexed by the sign of the cosine, as 0 for positive and 1 for
@@ -408,7 +422,7 @@ fn inverse_rational(coef: &[i32; 64], out: &mut [u8; 64]) {
     const NEGATIVE: [usize; 8] = [0, 1, 1, 0, 0, 1, 1, 0];
     for y in 0..8 {
         for x in 0..8 {
-            out[y * 8 + x] = corners[NEGATIVE[x]][NEGATIVE[y]];
+            put(y * 8 + x, corners[NEGATIVE[x]][NEGATIVE[y]]);
         }
     }
 }
@@ -485,7 +499,7 @@ mod tests {
         let sum = reference(coef);
         std::array::from_fn(|index| {
             let narrow = narrow(coef);
-            exact(&narrow, index % 8, index / 8, sum[index])
+            exact::<128>(&narrow, index % 8, index / 8, sum[index]) as u8
         })
     }
 
@@ -504,7 +518,7 @@ mod tests {
             if (value - value.floor() - 0.5).abs() < 1e-9 {
                 continue;
             }
-            assert_eq!(got[index], sample(value), "coef {coef:?}");
+            assert_eq!(u16::from(got[index]), sample::<128>(value), "coef {coef:?}");
             compared += 1;
         }
         assert!(compared > 0);
@@ -642,6 +656,7 @@ mod tests {
         assert_eq!(ours(&coef), [255; 64]);
         coef[0] = -9000;
         assert_eq!(ours(&coef), [0; 64]);
+        let sample = sample::<128>;
         assert_eq!((sample(-127.5), sample(-127.49), sample(126.5), sample(126.49)), (1, 1, 255, 254));
         assert_eq!((sample(-128.5), sample(-128.49), sample(126.6), sample(128.0)), (0, 0, 255, 255));
     }

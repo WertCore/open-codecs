@@ -1,10 +1,10 @@
 //! Markers and their segments: ITU-T T.81 B.2 (the frame and scan headers,
 //! the tables) and Annex B (the marker codes).
 //!
-//! Every process other than baseline and extended sequential DCT with
-//! Huffman coding arrives here as a marker code, and each has its name in
-//! the [`Error::Unsupported`] it returns, so that a caller learns what the
-//! stream uses instead of a generic failure.
+//! The processes that are not implemented, those of the hierarchical mode
+//! and JPEG-LS, arrive here as marker codes, and each has its name in the
+//! [`Error::Unsupported`] it returns, so that a caller learns what the stream
+//! uses instead of a generic failure.
 
 use std::sync::Arc;
 
@@ -22,11 +22,17 @@ pub(crate) mod code {
     pub const DRI: u8 = 0xDD;
     pub const DNL: u8 = 0xDC;
     pub const DAC: u8 = 0xCC;
+    pub const DHP: u8 = 0xDE;
+    pub const EXP: u8 = 0xDF;
     pub const COM: u8 = 0xFE;
     pub const APP0: u8 = 0xE0;
     pub const APP14: u8 = 0xEE;
     pub const SOF0: u8 = 0xC0;
     pub const SOF1: u8 = 0xC1;
+    pub const SOF2: u8 = 0xC2;
+    pub const SOF3: u8 = 0xC3;
+    /// The ones with arithmetic coding are so much further.
+    pub const ARITHMETIC: u8 = 8;
     pub const SOF48: u8 = 0xF7;
     pub const LSE: u8 = 0xF8;
 }
@@ -34,18 +40,27 @@ pub(crate) mod code {
 /// The coding process of a frame (T.81 Table B.2: the SOF markers).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Process {
-    /// Baseline sequential DCT, Huffman coded (SOF0).
+    /// Baseline sequential DCT (SOF0).
     Baseline,
-    /// Extended sequential DCT, Huffman coded (SOF1).
+    /// Extended sequential DCT (SOF1, and SOF9 with arithmetic coding).
     ExtendedSequential,
+    /// Progressive DCT (SOF2 and SOF10).
+    Progressive,
+    /// Lossless (SOF3 and SOF11).
+    Lossless,
 }
 
 impl Process {
-    /// The name of the SOF marker.
-    pub fn marker(self) -> &'static str {
-        match self {
-            Process::Baseline => "SOF0",
-            Process::ExtendedSequential => "SOF1",
+    /// The name of the SOF marker, which also depends on the entropy coding.
+    pub fn marker(self, arithmetic: bool) -> &'static str {
+        match (self, arithmetic) {
+            (Process::Baseline, _) => "SOF0",
+            (Process::ExtendedSequential, false) => "SOF1",
+            (Process::Progressive, false) => "SOF2",
+            (Process::Lossless, false) => "SOF3",
+            (Process::ExtendedSequential, true) => "SOF9",
+            (Process::Progressive, true) => "SOF10",
+            (Process::Lossless, true) => "SOF11",
         }
     }
 }
@@ -107,9 +122,11 @@ pub struct Avi1 {
 pub struct FrameHeader {
     /// The process the frame is coded with.
     pub process: Process,
+    /// Arithmetic instead of Huffman coding.
+    pub arithmetic: bool,
     /// `P`, bits per sample.
     pub precision: u8,
-    /// `Y`, in lines.
+    /// `Y`, in lines. Zero if a DNL segment after the first scan has it.
     pub height: u32,
     /// `X`, in samples per line.
     pub width: u32,
@@ -135,6 +152,18 @@ pub(crate) struct ScanComponent {
     pub dc_table: u8,
     /// `Taj`, the AC Huffman table.
     pub ac_table: u8,
+}
+
+/// A scan header (T.81 B.2.3).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ScanHeader {
+    pub components: Vec<ScanComponent>,
+    /// `Ss` and `Se`: the coefficients that the scan has. The first is the
+    /// predictor in a lossless scan.
+    pub band: (usize, usize),
+    /// `Ah` and `Al`: the bit positions of successive approximation. The second
+    /// is the point transform in a lossless scan.
+    pub approximation: (u8, u8),
 }
 
 /// Reads a frame's markers in order.
@@ -208,24 +237,22 @@ pub(crate) fn read_quant_tables(
     while at < segment.len() {
         let precision = segment[at] >> 4;
         let destination = (segment[at] & 15) as usize;
-        if precision == 1 {
-            return Err(Error::Unsupported("16-bit quantization table values"));
-        }
         if precision > 1 {
             return Err(Error::Malformed("quantization table precision above 1"));
         }
         if destination > 3 {
             return Err(Error::Malformed("quantization table number above 3"));
         }
+        let size = if precision == 1 { 2 } else { 1 };
         let values = segment
-            .get(at + 1..at + 65)
+            .get(at + 1..at + 1 + 64 * size)
             .ok_or(Error::Truncated("quantization table"))?;
         let mut table = [0u16; 64];
-        for (k, &value) in values.iter().enumerate() {
-            table[ZIGZAG[k] as usize] = value as u16;
+        for (value, &index) in values.chunks_exact(size).zip(&ZIGZAG) {
+            table[index as usize] = value.iter().fold(0, |value, &byte| value << 8 | u16::from(byte));
         }
         tables[destination] = Some(table);
-        at += 65;
+        at += 1 + 64 * size;
     }
     Ok(())
 }
@@ -264,21 +291,51 @@ pub(crate) fn read_huffman_tables(
     Ok(())
 }
 
+/// T.81 B.2.4.3: the conditioning of arithmetic coding in a DAC segment.
+pub(crate) fn read_conditioning(segment: &[u8], dc: &mut [(u8, u8); 4], ac: &mut [u8; 4]) -> Result<()> {
+    for pair in segment.chunks(2) {
+        let &[number, value] = pair else {
+            return Err(Error::Truncated("arithmetic conditioning"));
+        };
+        let (class, destination) = (number >> 4, (number & 15) as usize);
+        if class > 1 || destination > 3 {
+            return Err(Error::Malformed("arithmetic conditioning table of no such class or number"));
+        }
+        if class == 0 {
+            let (lower, upper) = (value & 15, value >> 4);
+            if lower > upper {
+                return Err(Error::Malformed("arithmetic conditioning bounds the wrong way round"));
+            }
+            dc[destination] = (lower, upper);
+        } else {
+            if !(1..=63).contains(&value) {
+                return Err(Error::Malformed("arithmetic conditioning index is not 1 to 63"));
+            }
+            ac[destination] = value;
+        }
+    }
+    Ok(())
+}
+
+/// T.81 B.2.5: the number of lines in a DNL segment.
+pub(crate) fn read_number_of_lines(segment: &[u8]) -> Result<u32> {
+    match segment {
+        [0, 0] => Err(Error::Malformed("number of lines is zero")),
+        [high, low] => Ok(u16::from_be_bytes([*high, *low]).into()),
+        _ => Err(Error::Malformed("number of lines is not two bytes")),
+    }
+}
+
 /// T.81 B.2.2: the frame header. The process is the SOF marker's; every
 /// other SOF code names a process this decoder does not implement.
-pub(crate) fn read_frame_header(process: u8, segment: &[u8]) -> Result<FrameHeader> {
-    let process = match process {
+pub(crate) fn read_frame_header(marker: u8, segment: &[u8]) -> Result<FrameHeader> {
+    let arithmetic = marker > code::ARITHMETIC + code::SOF0;
+    let process = match marker - if arithmetic { code::ARITHMETIC } else { 0 } {
         code::SOF0 => Process::Baseline,
         code::SOF1 => Process::ExtendedSequential,
-        0xC2 => return Err(Error::Unsupported("progressive JPEG (SOF2)")),
-        0xC3 => return Err(Error::Unsupported("lossless JPEG (SOF3)")),
-        0xC5..=0xC7 => {
-            return Err(Error::Unsupported(
-                "differential sequential, progressive or lossless JPEG (SOF5 to SOF7)",
-            ))
-        }
-        0xC9..=0xCB => return Err(Error::Unsupported("arithmetic coding (SOF9 to SOF11)")),
-        0xCD..=0xCF => return Err(Error::Unsupported("arithmetic coding (SOF13 to SOF15)")),
+        code::SOF2 => Process::Progressive,
+        code::SOF3 => Process::Lossless,
+        0xC5..=0xC7 => return Err(Error::Unsupported("hierarchical JPEG (SOF5 to SOF7, SOF13 to SOF15)")),
         _ => return Err(Error::Malformed("frame header without a SOF marker")),
     };
     let head = segment.get(..6).ok_or(Error::Truncated("frame header"))?;
@@ -286,27 +343,18 @@ pub(crate) fn read_frame_header(process: u8, segment: &[u8]) -> Result<FrameHead
     let height = u16::from_be_bytes([head[1], head[2]]) as u32;
     let width = u16::from_be_bytes([head[3], head[4]]) as u32;
     let count = head[5];
-    match precision {
-        8 => {}
-        // T.81 B.2.2 allows 12-bit samples in the extended process only; a
-        // baseline header that claims them is refused for the same reason.
-        12 => return Err(Error::Unsupported("12-bit sample precision")),
+    match (process, precision) {
+        (Process::Lossless, 2..=16) | (_, 8) => {}
+        (Process::Lossless, _) => return Err(Error::Malformed("sample precision is not 2 to 16")),
+        (Process::ExtendedSequential | Process::Progressive, 12) => {}
+        (Process::Baseline, 12) => return Err(Error::Malformed("baseline frame of 12-bit samples")),
         _ => return Err(Error::Malformed("sample precision is neither 8 nor 12")),
-    }
-    if height == 0 {
-        // The height would follow the scan in a DNL marker.
-        return Err(Error::Unsupported(
-            "frames whose height is defined after the scan (DNL)",
-        ));
     }
     if width == 0 {
         return Err(Error::Malformed("frame width is zero"));
     }
     if count == 0 || count > 4 {
         return Err(Error::Malformed("frame has 0 or more than 4 components"));
-    }
-    if count == 4 {
-        return Err(Error::Unsupported("four-component (CMYK or YCCK) frames"));
     }
     let mut components = Vec::with_capacity(count as usize);
     for n in 0..count as usize {
@@ -333,6 +381,7 @@ pub(crate) fn read_frame_header(process: u8, segment: &[u8]) -> Result<FrameHead
     }
     Ok(FrameHeader {
         process,
+        arithmetic,
         precision,
         height,
         width,
@@ -345,12 +394,12 @@ pub(crate) fn read_frame_header(process: u8, segment: &[u8]) -> Result<FrameHead
 }
 
 /// T.81 B.2.3: the scan header. The frame is the one the scan belongs to.
-pub(crate) fn read_scan_header(segment: &[u8], frame: &FrameHeader) -> Result<Vec<ScanComponent>> {
+pub(crate) fn read_scan_header(segment: &[u8], frame: &FrameHeader) -> Result<ScanHeader> {
     let count = *segment.first().ok_or(Error::Truncated("scan header"))? as usize;
     if count == 0 || count > frame.components.len() {
         return Err(Error::Malformed("scan has 0 components or more than the frame"));
     }
-    let mut scan = Vec::with_capacity(count);
+    let mut components = Vec::with_capacity(count);
     for n in 0..count {
         let fields = segment
             .get(1 + n * 2..3 + n * 2)
@@ -360,14 +409,14 @@ pub(crate) fn read_scan_header(segment: &[u8], frame: &FrameHeader) -> Result<Ve
             .iter()
             .position(|component| component.id == fields[0])
             .ok_or(Error::Malformed("scan names a component the frame does not have"))?;
-        if scan.iter().any(|other: &ScanComponent| other.index == index) {
+        if components.iter().any(|other: &ScanComponent| other.index == index) {
             return Err(Error::Malformed("scan names a component twice"));
         }
         let (dc_table, ac_table) = (fields[1] >> 4, fields[1] & 15);
         if dc_table > 3 || ac_table > 3 {
             return Err(Error::Malformed("scan names Huffman table above 3"));
         }
-        scan.push(ScanComponent {
+        components.push(ScanComponent {
             index,
             dc_table,
             ac_table,
@@ -375,10 +424,17 @@ pub(crate) fn read_scan_header(segment: &[u8], frame: &FrameHeader) -> Result<Ve
     }
     // Ss, Se, Ah and Al follow. Sequential DCT has one value for each (B.2.3)
     // and no use for them, and not every camera writes those.
-    segment
+    let &[first, last, approximation] = segment
         .get(1 + count * 2..4 + count * 2)
-        .ok_or(Error::Truncated("scan header"))?;
-    Ok(scan)
+        .ok_or(Error::Truncated("scan header"))?
+    else {
+        unreachable!("three bytes");
+    };
+    Ok(ScanHeader {
+        components,
+        band: (first.into(), last.into()),
+        approximation: (approximation >> 4, approximation & 15),
+    })
 }
 
 /// T.81 B.2.4.4: the restart interval, in MCUs.
@@ -443,8 +499,7 @@ pub(crate) fn marker_feature(marker: u8) -> Option<&'static str> {
     match marker {
         0x01 | code::COM => None,                         // TEM, comment
         0xC8 => Some("JPEG extension marker JPG"),
-        code::DAC => Some("arithmetic coding (DAC)"),
-        code::DNL => Some("frames whose height is defined after the scan (DNL)"),
+        code::DHP | code::EXP => Some("hierarchical JPEG (DHP)"),
         code::SOF48 => Some("JPEG-LS (SOF48)"),
         code::LSE => Some("JPEG-LS (LSE)"),
         0xF0..=0xFD => Some("JPEG extension marker JPGn"),
@@ -509,17 +564,17 @@ mod tests {
         let mut segment = Vec::new();
         segment.push(0x01); // 8-bit, table 1
         segment.extend((0..64).map(|k| ZIGZAG[k] + 1));
-        segment.push(0x10); // 16-bit values are not supported
+        segment.push(0x10); // 16-bit, table 0
+        segment.extend((0..64).flat_map(|k| (u16::from(ZIGZAG[k]) * 1000).to_be_bytes()));
         let mut tables = [None; 4];
         read_quant_tables(&segment[..65], &mut tables).unwrap();
         let table = tables[1].unwrap();
         for k in 0..64 {
             assert_eq!(table[k], k as u16 + 1);
         }
-        assert_eq!(
-            read_quant_tables(&segment, &mut tables),
-            Err(Error::Unsupported("16-bit quantization table values"))
-        );
+        read_quant_tables(&segment, &mut tables).unwrap();
+        assert_eq!(tables[0].unwrap(), std::array::from_fn(|k| k as u16 * 1000));
+        assert_eq!(read_quant_tables(&segment[65..190], &mut tables), Err(Error::Truncated("quantization table")));
         assert_eq!(read_quant_tables(&[0x00, 1], &mut tables), Err(Error::Truncated("quantization table")));
         // 8-bit precision above one, and a table number above three.
         let invalid = |head: u8| {
@@ -569,23 +624,44 @@ mod tests {
         assert_eq!(header.components[2].quant_table, 1);
         assert_eq!(read_frame_header(0xC1, &segment).unwrap().process, Process::ExtendedSequential);
 
-        let rejections: [(u8, &[u8], &str); 8] = [
-            (0xC2, &segment, "progressive JPEG (SOF2)"),
-            (0xC3, &segment, "lossless JPEG (SOF3)"),
-            (0xC6, &segment, "differential sequential, progressive or lossless JPEG (SOF5 to SOF7)"),
-            (0xCA, &segment, "arithmetic coding (SOF9 to SOF11)"),
-            (0xCE, &segment, "arithmetic coding (SOF13 to SOF15)"),
-            (0xC1, &frame_segment(12, 16, 16, &components), "12-bit sample precision"),
-            (0xC0, &frame_segment(8, 16, 0, &components), "frames whose height is defined after the scan (DNL)"),
-            (0xC0, &frame_segment(8, 16, 16, &[[1, 0x11, 0], [2, 0x11, 0], [3, 0x11, 0], [4, 0x11, 0]]), "four-component (CMYK or YCCK) frames"),
-        ];
-        for (marker, segment, name) in rejections {
+        for (marker, process, arithmetic, name) in [
+            (0xC2, Process::Progressive, false, "SOF2"),
+            (0xC3, Process::Lossless, false, "SOF3"),
+            (0xC9, Process::ExtendedSequential, true, "SOF9"),
+            (0xCA, Process::Progressive, true, "SOF10"),
+            (0xCB, Process::Lossless, true, "SOF11"),
+        ] {
+            let header = read_frame_header(marker, &segment).unwrap();
+            assert_eq!((header.process, header.arithmetic), (process, arithmetic));
+            assert_eq!(process.marker(arithmetic), name);
+        }
+        for marker in [0xC5, 0xC6, 0xC7, 0xCD, 0xCE, 0xCF] {
             assert_eq!(
-                read_frame_header(marker, segment),
-                Err(Error::Unsupported(name)),
+                read_frame_header(marker, &segment),
+                Err(Error::Unsupported("hierarchical JPEG (SOF5 to SOF7, SOF13 to SOF15)")),
                 "marker {marker:#x}"
             );
         }
+        // Precisions, by process.
+        let ok = |marker, precision| read_frame_header(marker, &frame_segment(precision, 16, 16, &components)).is_ok();
+        assert_eq!([0xC0, 0xC1, 0xC2, 0xC9, 0xCA, 0xC3].map(|marker| ok(marker, 12)), [false, true, true, true, true, true]);
+        assert!(ok(0xC3, 2) && ok(0xC3, 16) && !ok(0xC3, 1) && !ok(0xC3, 17) && !ok(0xC1, 10));
+        // The height can come later, and there can be four components.
+        assert_eq!(read_frame_header(0xC0, &frame_segment(8, 16, 0, &components)).unwrap().height, 0);
+        let four = [[1, 0x11, 0], [2, 0x11, 0], [3, 0x11, 0], [4, 0x11, 0]];
+        assert_eq!(read_frame_header(0xC0, &frame_segment(8, 16, 16, &four)).unwrap().components.len(), 4);
+    }
+
+    #[test]
+    fn arithmetic_conditioning_has_bounds() {
+        let (mut dc, mut ac) = ([(0, 1); 4], [5; 4]);
+        read_conditioning(&[0x01, 0x42, 0x13, 63], &mut dc, &mut ac).unwrap();
+        assert_eq!((dc, ac), ([(0, 1), (2, 4), (0, 1), (0, 1)], [5, 5, 5, 63]));
+        for wrong in [&[0x00, 0x12][..], &[0x10, 0], &[0x10, 64], &[0x04, 0x10], &[0x20, 0x10], &[0x00]] {
+            assert!(read_conditioning(wrong, &mut dc, &mut ac).is_err(), "{wrong:x?}");
+        }
+        assert_eq!(read_number_of_lines(&[1, 2]), Ok(258));
+        assert!(read_number_of_lines(&[0, 0]).is_err() && read_number_of_lines(&[1]).is_err());
     }
 
     #[test]
@@ -614,11 +690,9 @@ mod tests {
         long.push(0);
         assert_eq!(read_frame_header(code::SOF0, &long), read_frame_header(code::SOF0, &segment));
         assert_eq!(read_frame_header(0xC8, &segment), Err(Error::Malformed("frame header without a SOF marker")));
-        // 12-bit samples are unsupported whatever the process; other
-        // precisions exist in no process.
         assert_eq!(
             read_frame_header(code::SOF0, &frame_segment(12, 16, 16, &[[1, 0x11, 0]])),
-            Err(Error::Unsupported("12-bit sample precision"))
+            Err(Error::Malformed("baseline frame of 12-bit samples"))
         );
         assert_eq!(
             read_frame_header(code::SOF0, &frame_segment(10, 16, 16, &[[1, 0x11, 0]])),
@@ -636,8 +710,9 @@ mod tests {
         let frame = read_frame_header(code::SOF0, &frame_segment(8, 16, 16, &components)).unwrap();
         let segment = [3, 1, 0x00, 2, 0x11, 3, 0x11, 0, 63, 0];
         let scan = read_scan_header(&segment, &frame).unwrap();
+        assert_eq!((scan.band, scan.approximation), ((0, 63), (0, 0)));
         assert_eq!(
-            scan,
+            scan.components,
             vec![
                 ScanComponent { index: 0, dc_table: 0, ac_table: 0 },
                 ScanComponent { index: 1, dc_table: 1, ac_table: 1 },
@@ -645,7 +720,7 @@ mod tests {
             ]
         );
         let one = [1, 3, 0x01, 0, 63, 0];
-        assert_eq!(read_scan_header(&one, &frame).unwrap(), vec![ScanComponent { index: 2, dc_table: 0, ac_table: 1 }]);
+        assert_eq!(read_scan_header(&one, &frame).unwrap().components, vec![ScanComponent { index: 2, dc_table: 0, ac_table: 1 }]);
 
         let malformed: [(&[u8], &str); 5] = [
             (&[0, 0, 63, 0], "scan has 0 components or more than the frame"),
@@ -657,8 +732,8 @@ mod tests {
         for (segment, why) in malformed {
             assert_eq!(read_scan_header(segment, &frame), Err(Error::Malformed(why)));
         }
-        // A sequential scan is whole whatever its last three values are.
-        assert_eq!(read_scan_header(&[1, 1, 0, 0, 0, 0], &frame), read_scan_header(&[1, 1, 0, 0, 63, 0], &frame));
+        let scan = read_scan_header(&[1, 1, 0, 1, 5, 0x21], &frame).unwrap();
+        assert_eq!((scan.band, scan.approximation), ((1, 5), (2, 1)));
         assert_eq!(read_scan_header(&[], &frame), Err(Error::Truncated("scan header")));
         assert_eq!(read_scan_header(&[1, 1, 0, 0, 63], &frame), Err(Error::Truncated("scan header")));
         assert_eq!(read_scan_header(&[1, 1], &frame), Err(Error::Truncated("scan component")));
@@ -708,8 +783,7 @@ mod tests {
 
     #[test]
     fn only_markers_that_announce_a_feature_name_one() {
-        assert_eq!(marker_feature(0xCC), Some("arithmetic coding (DAC)"));
-        assert_eq!(marker_feature(0xDC), Some("frames whose height is defined after the scan (DNL)"));
+        assert_eq!(marker_feature(0xDE), Some("hierarchical JPEG (DHP)"));
         assert_eq!(marker_feature(0xF5), Some("JPEG extension marker JPGn"));
         assert_eq!(marker_feature(code::SOF48), Some("JPEG-LS (SOF48)"));
         assert_eq!(marker_feature(code::LSE), Some("JPEG-LS (LSE)"));

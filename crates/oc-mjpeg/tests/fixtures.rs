@@ -208,18 +208,9 @@ fn padding_before_and_a_missing_end_of_image_are_fine() {
 
 #[test]
 fn refused_frames_are_refused_by_name() {
-    let refused: [(&str, &str); 11] = [
-        ("progressive", "progressive JPEG (SOF2)"),
-        ("arithmetic", "arithmetic coding (SOF9 to SOF11)"),
-        ("lossless", "lossless JPEG (SOF3)"),
-        ("differential", "differential sequential, progressive or lossless JPEG (SOF5 to SOF7)"),
-        ("arithmetic_lossless", "arithmetic coding (SOF9 to SOF11)"),
-        ("12bit", "12-bit sample precision"),
-        ("cmyk", "four-component (CMYK or YCCK) frames"),
+    let refused = [
+        ("differential", "hierarchical JPEG (SOF5 to SOF7, SOF13 to SOF15)"),
         ("jpegls", "JPEG-LS (SOF48)"),
-        ("height_by_dnl", "frames whose height is defined after the scan (DNL)"),
-        ("16bit_quant", "16-bit quantization table values"),
-        ("rgb_adobe", "RGB JPEG (Adobe transform 0)"),
     ];
     for (name, feature) in refused {
         let data = fixture("rejected", &format!("{name}.jpg"));

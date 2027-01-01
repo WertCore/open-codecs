@@ -45,9 +45,23 @@ macro_rules! with_row {
 }
 
 /// Row `cy` of the chroma of a 4:2:0 picture, in the depth of the stream. A
-/// sample is the average of exactly the area it covers in `plane`.
+/// sample is the average of exactly the area it covers in `plane`, or the one
+/// that covers its area if chroma has fewer samples.
 fn chroma_row(plane: &Plane, chroma: Chroma, cy: usize, sums: &mut [u32], out: &mut [u16]) {
     let (across, down) = match chroma {
+        Chroma::Yuv411 | Chroma::Yuv410 => {
+            let rows = if chroma == Chroma::Yuv411 { [2 * cy, 2 * cy + 1] } else { [cy / 2; 2] };
+            let last = plane.height().saturating_sub(1);
+            if plane.height() == 0 || plane.width() == 0 {
+                return;
+            }
+            let rows = rows.map(|y| plane.row(y.min(last)));
+            for (x, to) in out.iter_mut().enumerate() {
+                let x = (x / 2).min(plane.width() - 1);
+                *to = ((u32::from(rows[0].get(x)) + u32::from(rows[1].get(x)) + 1) >> 1) as u16;
+            }
+            return;
+        }
         Chroma::Yuv420 | Chroma::Monochrome => (1, 1),
         Chroma::Yuv422 => (1, 2),
         Chroma::Yuv440 => (2, 1),
@@ -216,21 +230,21 @@ mod tests {
         assert_eq!(frame_size(4, 4, true), 48);
     }
 
-    /// One chroma sample by its definition: the average of what it covers.
+    /// One chroma sample by its definition: the average of what its four luma
+    /// samples have.
     fn chroma_at(plane: &dyn Fn(usize, usize) -> u16, chroma: Chroma, cx: usize, cy: usize) -> u16 {
         let (sub_w, sub_h) = chroma.subsampling();
-        let (across, down) = (2 / sub_w, 2 / sub_h);
-        let area = (0..down).flat_map(|dy| (0..across).map(move |dx| (dx, dy)));
-        let sum: usize = area
-            .map(|(dx, dy)| plane(across * cx + dx, down * cy + dy) as usize)
+        let sum: usize = [(0, 0), (1, 0), (0, 1), (1, 1)]
+            .map(|(dx, dy)| plane((2 * cx + dx) / sub_w, (2 * cy + dy) / sub_h) as usize)
+            .iter()
             .sum();
-        let count = across * down;
-        ((sum + count / 2) / count) as u16
+        ((sum + 2) / 4) as u16
     }
 
     #[test]
     fn every_format_matches_the_definition() {
-        let formats = [Chroma::Yuv420, Chroma::Yuv422, Chroma::Yuv440, Chroma::Yuv444];
+        let formats =
+            [Chroma::Yuv420, Chroma::Yuv422, Chroma::Yuv440, Chroma::Yuv444, Chroma::Yuv411, Chroma::Yuv410];
         for chroma in formats {
             for depth in [8u8, 9, 10, 12] {
                 for (width, height) in [(2usize, 2usize), (34, 6), (48, 4), (35, 7)] {

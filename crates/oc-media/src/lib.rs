@@ -19,6 +19,10 @@ pub enum Chroma {
     Yuv422,
     Yuv440,
     Yuv444,
+    /// Chroma at a quarter of the width, as in DV.
+    Yuv411,
+    /// Chroma at a quarter of the width and of the height.
+    Yuv410,
 }
 
 impl Chroma {
@@ -40,6 +44,8 @@ impl Chroma {
             Chroma::Yuv422 => (2, 1),
             Chroma::Yuv440 => (1, 2),
             Chroma::Yuv444 => (1, 1),
+            Chroma::Yuv411 => (4, 1),
+            Chroma::Yuv410 => (4, 4),
         }
     }
 }

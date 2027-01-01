@@ -29,17 +29,23 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+mod arithmetic;
 mod bitstream;
 mod error;
 mod huffman;
 mod idct;
+mod lossless;
 mod marker;
+mod progressive;
 mod sample;
 mod scan;
+mod sequential;
 mod split;
 mod zigzag;
 
-use marker::{Reader, code};
+use lossless::{Lossless, Samples};
+use marker::{code, Reader, ScanHeader};
+use progressive::Coefficients;
 
 pub use error::{Error, Result};
 pub use marker::{Avi1, Component, Field, FrameHeader, Jfif, Process};
@@ -47,7 +53,7 @@ pub use sample::{probe_sample, Container};
 pub use scan::Plane;
 pub use split::{frame_start, is_jpeg, split_frames, split_samples, starts_like_jpeg};
 
-use scan::{Damage, Layout, Tables};
+use scan::{Coder, Damage, Layout, Tables};
 
 /// The largest frame decoded, in samples of the largest component: an
 /// 8192 by 8192 luma plane.
@@ -62,6 +68,10 @@ pub struct Picture {
     pub height: usize,
     /// The process the frame was coded with.
     pub process: Process,
+    /// Arithmetic instead of Huffman coding.
+    pub arithmetic: bool,
+    /// What the components are.
+    pub colour: Colour,
     /// Bits per sample.
     pub precision: u8,
     /// Sampling factor `(Hi, Vi)` of each component, in frame order.
@@ -99,6 +109,10 @@ impl Picture {
 pub struct Info {
     /// The process the frame is coded with.
     pub process: Process,
+    /// Arithmetic instead of Huffman coding.
+    pub arithmetic: bool,
+    /// What the components are.
+    pub colour: Colour,
     /// `P`, bits per sample.
     pub precision: u8,
     /// `X`, samples per line of the first component.
@@ -134,12 +148,29 @@ pub struct Decoder {
     tolerant: bool,
 }
 
-/// What [`Decoder::run`] read.
-struct Read {
+/// A frame while it is read.
+struct Frame {
     header: FrameHeader,
-    layout: Layout,
+    /// Known with the first scan, as the height can come after it.
+    layout: Option<Layout>,
     planes: Vec<Plane>,
-    damage: Option<Error>,
+    /// Of a progressive frame, with the tables that go with them.
+    coefficients: Option<(Coefficients, [Option<[u16; 64]>; 4])>,
+    /// The components that had a scan.
+    covered: [bool; 4],
+    damage: Damage,
+}
+
+impl Frame {
+    fn is_covered(&self) -> bool {
+        self.covered[..self.header.components.len()].iter().all(|&covered| covered)
+    }
+
+    fn cover(&mut self, scan: &ScanHeader) {
+        for component in &scan.components {
+            self.covered[component.index] = true;
+        }
+    }
 }
 
 impl Decoder {
@@ -191,13 +222,16 @@ impl Decoder {
         data: &[u8],
         transform: &mut impl FnMut(&[i32; 64], &mut [u8; 64]),
     ) -> Result<Option<(Picture, bool)>> {
-        let Some(Read { header, layout, planes, damage }) = self.run(data, true, transform)? else {
+        let Some(frame) = self.run(data, true, transform)? else {
             return Ok(None);
         };
+        let Frame { header, planes, damage, .. } = frame;
         let picture = Picture {
-            width: layout.components[0].width,
-            height: layout.components[0].height,
+            width: planes[0].width(),
+            height: planes[0].height(),
             process: header.process,
+            arithmetic: header.arithmetic,
+            colour: Colour::of(&header),
             precision: header.precision,
             sampling: header
                 .components
@@ -209,7 +243,7 @@ impl Decoder {
             avi1: header.avi1,
             adobe_transform: header.adobe_transform,
             interlaced: false,
-            damage,
+            damage: damage.first,
         };
         Ok(Some((picture, header.multi_picture)))
     }
@@ -248,67 +282,65 @@ impl Decoder {
         data: &[u8],
         decode: bool,
         transform: &mut impl FnMut(&[i32; 64], &mut [u8; 64]),
-    ) -> Result<Option<Read>> {
+    ) -> Result<Option<Frame>> {
         let mut reader = Reader::new(data, split::find_soi(data)? + 2);
-        let mut frame: Option<(FrameHeader, Layout)> = None;
-        let mut planes: Vec<Plane> = Vec::new();
-        let mut covered = [false; 4];
-        let mut damage = Damage { tolerated: self.tolerant, first: None };
+        let mut frame: Option<Frame> = None;
         // Application segments come before the frame header they describe.
         let mut applications: Vec<(u8, &[u8])> = Vec::new();
         loop {
-            let result = self.step(
-                &mut reader,
-                decode,
-                transform,
-                &mut frame,
-                &mut planes,
-                &mut covered,
-                &mut damage,
-                &mut applications,
-            );
-            let complete = frame
-                .as_ref()
-                .is_some_and(|(header, _)| covered[..header.components.len()].iter().all(|&covered| covered));
-            match result {
-                Ok(true) => {}
-                Ok(false) => break,
-                // Nothing was missing any more.
-                Err(_) if complete => break,
-                Err(error) if !covered.contains(&true) => return Err(error),
-                Err(error) => {
-                    damage.note(error)?;
+            let result = self.step(&mut reader, decode, transform, &mut frame, &mut applications);
+            match (result, &mut frame) {
+                (Ok(true), _) => {}
+                (Ok(false), _) => break,
+                // Nothing was missing any more. Of a progressive frame nobody
+                // knows.
+                (Err(_), Some(frame)) if frame.is_covered() && frame.coefficients.is_none() => break,
+                (Err(error), Some(frame)) if frame.covered.contains(&true) => {
+                    frame.damage.note(error)?;
                     break;
                 }
+                (Err(error), _) => return Err(error),
             }
         }
         // No frame header: tables, and whatever else, were read and kept.
-        let Some((header, layout)) = frame else {
+        let Some(mut frame) = frame else {
             return Ok(None);
         };
-        if decode && covered[..header.components.len()].contains(&false) {
-            damage.note(Error::Truncated("frame ended before every component was decoded"))?;
-            if planes.is_empty() {
-                return Err(Error::Truncated("frame ended before every component was decoded"));
+        if frame.header.height == 0 {
+            return Err(Error::Malformed(NO_HEIGHT));
+        }
+        if !decode {
+            return Ok(Some(frame));
+        }
+        if !frame.is_covered() {
+            let error = Error::Truncated("frame ended before every component was decoded");
+            if !frame.covered.contains(&true) {
+                return Err(error);
             }
-            for (plane, _) in planes.iter_mut().zip(covered).filter(|(_, covered)| !covered) {
+            frame.damage.note(error)?;
+            for (plane, _) in frame.planes.iter_mut().zip(frame.covered).filter(|(_, covered)| !covered) {
                 plane.clear();
             }
         }
-        Ok(Some(Read { header, layout, planes, damage: damage.first }))
+        if let Some((coefficients, quant)) = frame.coefficients.take() {
+            let planes = frame.planes.iter_mut().zip(quant).enumerate();
+            for (index, (plane, quant)) in planes {
+                let Some(quant) = quant else { continue };
+                for (x, y, block) in coefficients.blocks(index) {
+                    plane.reconstruct(x, y, &progressive::dequantize(block, &quant), transform);
+                }
+            }
+        }
+        Ok(Some(frame))
     }
 
     /// Reads one marker and what belongs to it. False at the end of the frame.
-    #[allow(clippy::too_many_arguments)]
     fn step<'a>(
         &mut self,
         reader: &mut Reader<'a>,
         decode: bool,
         transform: &mut impl FnMut(&[i32; 64], &mut [u8; 64]),
-        frame: &mut Option<(FrameHeader, Layout)>,
-        planes: &mut Vec<Plane>,
-        covered: &mut [bool; 4],
-        damage: &mut Damage,
+        frame: &mut Option<Frame>,
         applications: &mut Vec<(u8, &'a [u8])>,
     ) -> Result<bool> {
         if reader.ended() {
@@ -325,10 +357,16 @@ impl Decoder {
                 &mut self.tables.dc,
                 &mut self.tables.ac,
             )?,
+            code::DAC => marker::read_conditioning(
+                reader.segment()?,
+                &mut self.tables.dc_bounds,
+                &mut self.tables.ac_bounds,
+            )?,
             code::DRI => {
                 self.restart_interval = marker::read_restart_interval(reader.segment()?)? as usize
             }
-            code::COM => {
+            // The first scan has looked at the number of lines.
+            code::COM | code::DNL => {
                 reader.segment()?;
             }
             // TEM, and a restart marker that no interval of the scan had.
@@ -336,11 +374,11 @@ impl Decoder {
             marker @ 0xE0..=0xEF => {
                 let segment = reader.segment()?;
                 match frame {
-                    Some((header, _)) => marker::read_application_segment(marker, segment, header),
+                    Some(frame) => marker::read_application_segment(marker, segment, &mut frame.header),
                     None => applications.push((marker, segment)),
                 }
             }
-            marker @ 0xC0..=0xCF if marker != 0xC8 && marker != code::DAC => {
+            marker @ 0xC0..=0xCF if marker != 0xC8 => {
                 if frame.is_some() {
                     return Ok(false);
                 }
@@ -348,61 +386,42 @@ impl Decoder {
                 for (number, segment) in applications.iter() {
                     marker::read_application_segment(*number, segment, &mut header);
                 }
-                check_colour(&header)?;
-                if u64::from(header.width) * u64::from(header.height) > MAX_SAMPLES {
-                    return Err(Error::Unsupported("frames over 2^26 samples"));
+                if header.components.len() == 3 && header.adobe_transform == Some(2) {
+                    return Err(Error::Malformed("Adobe YCCK transform on three components"));
                 }
-                let layout = Layout::of(&header);
-                *frame = Some((header, layout));
+                check_size(&header)?;
+                *frame = Some(Frame {
+                    header,
+                    layout: None,
+                    planes: Vec::new(),
+                    coefficients: None,
+                    covered: [false; 4],
+                    damage: Damage { tolerated: self.tolerant, first: None },
+                });
             }
             code::SOS => {
-                let Some((header, layout)) = frame else {
+                let Some(frame) = frame else {
                     return Err(Error::Malformed("scan before a frame header"));
                 };
-                let scan = marker::read_scan_header(reader.segment()?, header)?;
-                if !decode {
-                    for component in &scan {
-                        covered[component.index] = true;
-                    }
-                    // Later scans may come with tables that later frames use.
-                    if covered[..header.components.len()].contains(&false) {
+                let scan = marker::read_scan_header(reader.segment()?, &frame.header)?;
+                // It would take the place of what is there, whole or not.
+                if frame.header.process != Process::Progressive
+                    && scan.components.iter().any(|component| frame.covered[component.index])
+                {
+                    return Err(Error::Malformed("component is coded twice"));
+                }
+                if decode {
+                    self.decode_scan(reader, frame, &scan, transform)?;
+                } else {
+                    frame.cover(&scan);
+                    let last = frame.is_covered() && frame.header.process != Process::Progressive;
+                    if !last || frame.header.height == 0 {
+                        // Later scans may come with tables that later frames
+                        // use.
                         reader.pos = split::end_of_scan(reader.data, reader.pos);
-                        return Ok(true);
+                        find_height(reader, frame)?;
                     }
-                    return Ok(false);
-                }
-                // Places in a scan are counted in bits.
-                if reader.data.len() - reader.pos > usize::MAX / 8 {
-                    return Err(Error::Unsupported("scans of 2^29 bytes in a 32-bit program"));
-                }
-                self.segment.read(reader.data, reader.pos);
-                reader.pos = self.segment.end;
-                // A data unit has two codes, so two bits at least. This keeps
-                // a few bytes from asking for a picture of 2^26 samples. Of a
-                // damaged one, a part is enough.
-                let (bytes, units) = (self.segment.bytes.len(), layout.scan_blocks(&scan));
-                if bytes * 4 < units {
-                    damage.note(Error::Truncated("entropy-coded segment"))?;
-                    if bytes * 32 < units {
-                        return Err(Error::Truncated("entropy-coded segment"));
-                    }
-                }
-                if planes.is_empty() {
-                    *planes = layout.planes();
-                }
-                scan::decode_scan(
-                    &scan,
-                    header,
-                    layout,
-                    self.restart_interval,
-                    &self.tables,
-                    &self.segment,
-                    planes,
-                    transform,
-                    damage,
-                )?;
-                for component in &scan {
-                    covered[component.index] = true;
+                    return Ok(!last);
                 }
             }
             other => {
@@ -414,18 +433,169 @@ impl Decoder {
         }
         Ok(true)
     }
+
+    /// The scan whose entropy-coded data begin where the reader is.
+    fn decode_scan(
+        &mut self,
+        reader: &mut Reader,
+        frame: &mut Frame,
+        scan: &ScanHeader,
+        transform: &mut impl FnMut(&[i32; 64], &mut [u8; 64]),
+    ) -> Result<()> {
+        // Places in a scan are counted in bits.
+        if reader.data.len() - reader.pos > usize::MAX / 8 {
+            return Err(Error::Unsupported("scans of 2^29 bytes in a 32-bit program"));
+        }
+        self.segment.read(reader.data, reader.pos);
+        reader.pos = self.segment.end;
+        if frame.layout.is_none() {
+            find_height(reader, frame)?;
+        }
+        let (header, damage) = (&frame.header, &mut frame.damage);
+        let layout = frame.layout.get_or_insert_with(|| Layout::of(header));
+        let bytes = self.segment.bytes.len();
+        if header.arithmetic {
+            // Any number of zero bytes at the end can be left out (D.1.8), so
+            // the only sign of an end that is missing is the marker.
+            if reader.ended() {
+                damage.note(Error::Truncated("entropy-coded segment"))?;
+            }
+        } else {
+            // A data unit has two codes, so two bits at least, and in some
+            // processes one. This keeps a few bytes from asking for a picture
+            // of 2^26 samples. Of a damaged one, a part is enough. The AC scans
+            // of a progressive frame have codes for many units.
+            let bits = match header.process {
+                Process::Progressive if scan.band.0 > 0 => 0,
+                Process::Progressive | Process::Lossless => 1,
+                _ => 2,
+            };
+            let units = layout.scan_blocks(&scan.components) * bits;
+            if bytes * 8 < units {
+                damage.note(Error::Truncated("entropy-coded segment"))?;
+                if bytes * 64 < units {
+                    return Err(Error::Truncated("entropy-coded segment"));
+                }
+            }
+        }
+        if frame.planes.is_empty() {
+            frame.planes = layout.planes();
+        }
+        let (tables, segment, planes) = (&self.tables, &self.segment, &mut frame.planes);
+        let (grid, interval) = (layout.scan_grid(&scan.components), self.restart_interval);
+        match header.process {
+            Process::Baseline | Process::ExtendedSequential => {
+                let mut run = |coder: &mut dyn Coder| scan::decode_scan(grid, interval, segment, damage, coder);
+                sequential::with_coder(scan, header, layout, tables, segment, planes, transform, &mut run)?;
+            }
+            Process::Progressive => {
+                let (coefficients, quant) = frame
+                    .coefficients
+                    .get_or_insert_with(|| (Coefficients::new(layout), [None; 4]));
+                progressive::latch(quant, scan, header, tables)?;
+                coefficients.admit(scan)?;
+                if header.arithmetic {
+                    let mut coder = progressive::Arithmetic::new(scan, layout, tables, segment, coefficients);
+                    scan::decode_scan(grid, interval, segment, damage, &mut coder)?;
+                } else {
+                    let mut coder = progressive::Huffman::new(scan, layout, tables, segment, coefficients)?;
+                    scan::decode_scan(grid, interval, segment, damage, &mut coder)?;
+                }
+            }
+            Process::Lossless => {
+                // H.1.1. The prediction of an interval starts with a line.
+                if interval % grid.0 != 0 {
+                    return Err(Error::Malformed("restart interval of a lossless scan is not whole lines"));
+                }
+                let mut samples: Vec<Samples> = layout
+                    .components
+                    .iter()
+                    .enumerate()
+                    .map(|(index, component)| {
+                        let coded = scan.components.iter().any(|coded| coded.index == index);
+                        let size = if coded { component.stride * component.rows } else { 0 };
+                        Samples { stride: component.stride, data: vec![0; size] }
+                    })
+                    .collect();
+                let mut coder = Lossless::new(
+                    scan,
+                    header.precision,
+                    header.arithmetic,
+                    layout,
+                    tables,
+                    segment,
+                    &mut samples,
+                )?;
+                scan::decode_scan(grid, interval, segment, damage, &mut coder)?;
+                for component in &scan.components {
+                    planes[component.index].take(&samples[component.index].data, scan.approximation.1);
+                }
+            }
+        }
+        frame.cover(scan);
+        Ok(())
+    }
 }
 
-/// Three components are YCbCr (T.81 A.3.3 and the Adobe APP14 transform).
-fn check_colour(header: &FrameHeader) -> Result<()> {
-    if header.components.len() == 3 {
-        match header.adobe_transform {
-            Some(0) => return Err(Error::Unsupported("RGB JPEG (Adobe transform 0)")),
-            Some(2) => return Err(Error::Malformed("Adobe YCCK transform on three components")),
-            _ => {}
-        }
+const NO_HEIGHT: &str = "frame height is zero, and no DNL segment has it";
+
+/// The number of lines from a DNL segment after the first scan (T.81 B.2.5),
+/// if the reader is at one. It stays there.
+fn find_height(reader: &Reader, frame: &mut Frame) -> Result<()> {
+    let mut ahead = Reader::new(reader.data, reader.pos);
+    if !ahead.ended() && ahead.next_marker() == Ok(code::DNL) {
+        frame.header.height = marker::read_number_of_lines(ahead.segment()?)?;
+        check_size(&frame.header)?;
+    }
+    if frame.header.height == 0 {
+        return Err(Error::Malformed(NO_HEIGHT));
     }
     Ok(())
+}
+
+fn check_size(header: &FrameHeader) -> Result<()> {
+    if u64::from(header.width) * u64::from(header.height) > MAX_SAMPLES {
+        return Err(Error::Unsupported("frames over 2^26 samples"));
+    }
+    Ok(())
+}
+
+/// What the components of a frame are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Colour {
+    /// One component.
+    Grey,
+    /// Luma, Cb and Cr with the full range (ITU-T T.871).
+    YCbCr,
+    /// Red, green and blue.
+    Rgb,
+    /// Cyan, magenta, yellow and black. The largest sample is no ink, as
+    /// Adobe's programs store it.
+    Cmyk,
+    /// Cyan, magenta and yellow ink as if they were red, green and blue, and
+    /// these as [`Colour::YCbCr`]; and black as in [`Colour::Cmyk`].
+    Ycck,
+    /// Nothing says what they are.
+    Unknown,
+}
+
+impl Colour {
+    /// The specification leaves this to applications. They go by the JFIF
+    /// segment, the transform in that of Adobe, and identifiers that are
+    /// letters, in this order.
+    fn of(header: &FrameHeader) -> Colour {
+        let ids: Vec<u8> = header.components.iter().map(|component| component.id).collect();
+        match (ids.len(), header.adobe_transform) {
+            (1, _) => Colour::Grey,
+            (3, _) if header.jfif.is_some() => Colour::YCbCr,
+            (3, Some(0)) => Colour::Rgb,
+            (3, None) if ids == *b"RGB" => Colour::Rgb,
+            (3, _) => Colour::YCbCr,
+            (4, Some(2)) => Colour::Ycck,
+            (4, _) => Colour::Cmyk,
+            _ => Colour::Unknown,
+        }
+    }
 }
 
 /// Decodes one frame with a decoder of its own: the convenient way for a
@@ -453,6 +623,8 @@ pub fn probe(data: &[u8]) -> Result<Info> {
         .header;
     Ok(Info {
         process: header.process,
+        arithmetic: header.arithmetic,
+        colour: Colour::of(&header),
         precision: header.precision,
         width: header.width,
         height: header.height,
@@ -489,9 +661,9 @@ mod tests {
         // SOS with an empty scan header after SOI.
         let data = [0xFF, 0xD8, 0xFF, 0xDA, 0x00, 0x02];
         assert_eq!(decode(&data), Err(Error::Malformed("scan before a frame header")));
-        // DAC announces arithmetic coding.
-        let data = [0xFF, 0xD8, 0xFF, 0xCC];
-        assert_eq!(decode(&data), Err(Error::Unsupported("arithmetic coding (DAC)")));
+        // DHP announces the hierarchical mode.
+        let data = [0xFF, 0xD8, 0xFF, 0xDE];
+        assert_eq!(decode(&data), Err(Error::Unsupported("hierarchical JPEG (DHP)")));
         let data = [0xFF, 0xD8, 0xFF, 0x02];
         assert_eq!(decode(&data), Err(Error::Malformed("reserved marker")));
         // A marker cut off by the end of the data.

@@ -16,7 +16,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 
 use oc_media::{fourcc, Chroma, Codec, CodecInfo, Config, Decoder as FrameDecoder, Frame, FrameInfo, Plane};
-use oc_mjpeg::Container;
+use oc_mjpeg::{Colour, Container};
 use oc_threads::Workers;
 
 /// The MJPEG codec descriptor.
@@ -201,62 +201,151 @@ fn decode(decoder: &mut oc_mjpeg::Decoder, unit: &[u8], container: &Container) -
     Ok((frame_of(picture)?, damage))
 }
 
-/// Moves the decoder's planes into the neutral frame.
+/// Moves the decoder's planes into the neutral frame, which has luma and
+/// chroma: other colours are converted to these.
 fn frame_of(picture: oc_mjpeg::Picture) -> Result<Frame, String> {
-    let chroma = chroma_of(&picture)?;
-    let mut planes = picture.planes.into_iter();
-    let luma = planes.next().expect("a decoded frame has a luma plane");
-    Ok(Frame {
-        info: FrameInfo {
-            width: picture.width,
-            height: picture.height,
-            bit_depth: picture.precision.min(8) as u8,
-            chroma,
-        },
-        y: plane_of(luma),
-        u: planes.next().map(plane_of),
-        v: planes.next().map(plane_of),
-    })
+    let (width, height) = (picture.width, picture.height);
+    let frame = |chroma, planes: [Option<Plane>; 3]| {
+        let [y, u, v] = planes;
+        Frame {
+            info: FrameInfo { width, height, bit_depth: picture.precision, chroma },
+            y: y.expect("a decoded frame has a plane"),
+            u,
+            v,
+        }
+    };
+    match (picture.colour, &picture.planes[..]) {
+        (Colour::Grey, _) => {
+            let mut planes = picture.planes.into_iter().map(plane_of);
+            Ok(frame(Chroma::Monochrome, [planes.next(), None, None]))
+        }
+        (Colour::YCbCr, [luma, cb, cr]) => {
+            // Frames count from the luma plane, which must be the largest.
+            let sizes = [cb, cr].map(|plane| (plane.width(), plane.height()));
+            let chroma = CHROMA.into_iter().find(|chroma| {
+                let (across, down) = chroma.subsampling();
+                let size = (width.div_ceil(across), height.div_ceil(down));
+                sizes == [size; 2] && is_sampled(&picture.sampling, (across, down))
+            });
+            match chroma {
+                Some(chroma) => {
+                    let mut planes = picture.planes.into_iter().map(plane_of);
+                    Ok(frame(chroma, [planes.next(), planes.next(), planes.next()]))
+                }
+                // Every sample is still there, some of them more than once.
+                None => {
+                    let (width, height) = full_size(&picture);
+                    let planes = [luma, cb, cr].map(|plane| Some(spread(plane, width, height)));
+                    let mut frame = frame(Chroma::Yuv444, planes);
+                    (frame.info.width, frame.info.height) = (width, height);
+                    Ok(frame)
+                }
+            }
+        }
+        (Colour::Rgb | Colour::Cmyk | Colour::Ycck, _) => {
+            let (width, height) = full_size(&picture);
+            let mut frame = frame(Chroma::Yuv444, to_luma_and_chroma(&picture, width, height).map(Some));
+            (frame.info.width, frame.info.height) = (width, height);
+            Ok(frame)
+        }
+        _ => Err("unsupported MJPEG feature: a frame with two components has no YUV layout".to_string()),
+    }
+}
+
+/// The samplings that a frame can have a name for.
+const CHROMA: [Chroma; 6] =
+    [Chroma::Yuv420, Chroma::Yuv422, Chroma::Yuv444, Chroma::Yuv440, Chroma::Yuv411, Chroma::Yuv410];
+
+/// Whether the chroma components have so many times fewer samples than luma.
+fn is_sampled(sampling: &[(u8, u8)], (across, down): (usize, usize)) -> bool {
+    let luma = (usize::from(sampling[0].0), usize::from(sampling[0].1));
+    let of = |chroma: &(u8, u8)| (usize::from(chroma.0) * across, usize::from(chroma.1) * down);
+    sampling[1..].iter().all(|chroma| of(chroma) == luma)
+}
+
+/// The size of the largest component.
+fn full_size(picture: &oc_mjpeg::Picture) -> (usize, usize) {
+    let largest = |size: fn(&oc_mjpeg::Plane) -> usize| picture.planes.iter().map(size).max().unwrap_or(0);
+    (largest(oc_mjpeg::Plane::width), largest(oc_mjpeg::Plane::height))
+}
+
+/// Where the sample of a component is that covers `at` of `full` samples.
+fn nearest(at: usize, size: usize, full: usize) -> usize {
+    at * size / full
+}
+
+fn sample(plane: &oc_mjpeg::Plane, x: usize, y: usize) -> u16 {
+    match plane.bits() {
+        0..=8 => plane.row(y)[x].into(),
+        _ => plane.wide_row(y)[x],
+    }
+}
+
+/// The component with as many samples as the largest one.
+fn spread(plane: &oc_mjpeg::Plane, width: usize, height: usize) -> Plane {
+    let mut samples = Vec::with_capacity(width * height);
+    for y in 0..height {
+        let y = nearest(y, plane.height(), height);
+        samples.extend((0..width).map(|x| sample(plane, nearest(x, plane.width(), width), y)));
+    }
+    own_plane(samples, width, height, plane.bits())
+}
+
+fn own_plane(samples: Vec<u16>, width: usize, height: usize, bits: u8) -> Plane {
+    match bits {
+        0..=8 => Plane::new(samples.iter().map(|&sample| sample as u8).collect::<Vec<u8>>(), width, height),
+        _ => Plane::new(samples, width, height),
+    }
+}
+
+/// RGB, CMYK and YCCK as luma and chroma with the full range (ITU-T T.871). Ink
+/// takes light away in proportion, as there is no profile to ask.
+fn to_luma_and_chroma(picture: &oc_mjpeg::Picture, width: usize, height: usize) -> [Plane; 3] {
+    let largest = f64::from((1u32 << picture.precision) - 1);
+    let middle = f64::from(1u32 << (picture.precision - 1));
+    let to_sample = |value: f64| (value + 0.5).clamp(0.0, largest) as u16;
+    let mut planes = [0; 3].map(|_| Vec::with_capacity(width * height));
+    for y in 0..height {
+        for x in 0..width {
+            let mut parts = [0.0; 4];
+            for (part, plane) in parts.iter_mut().zip(&picture.planes) {
+                let (x, y) = (nearest(x, plane.width(), width), nearest(y, plane.height(), height));
+                *part = f64::from(sample(plane, x, y));
+            }
+            let [a, b, c, black] = parts;
+            let light = match picture.colour {
+                // No ink is the largest sample.
+                Colour::Cmyk => [a, b, c].map(|light| light * black / largest),
+                Colour::Ycck => {
+                    let (cb, cr) = (b - middle, c - middle);
+                    [a + 1.402 * cr, a - 0.344_136 * cb - 0.714_136 * cr, a + 1.772 * cb]
+                        .map(|ink| (largest - ink.clamp(0.0, largest)) * black / largest)
+                }
+                _ => [a, b, c],
+            };
+            let [r, g, b] = light;
+            let luma = 0.299 * r + 0.587 * g + 0.114 * b;
+            planes[0].push(to_sample(luma));
+            planes[1].push(to_sample((b - luma) / 1.772 + middle));
+            planes[2].push(to_sample((r - luma) / 1.402 + middle));
+        }
+    }
+    planes.map(|samples| own_plane(samples, width, height, picture.precision))
 }
 
 /// The plane over the component's block-aligned store: the picture part of
 /// it, which shares the store.
 fn plane_of(plane: oc_mjpeg::Plane) -> Plane {
-    let [width, height] = [plane.width(), plane.height()];
-    let (data, stride) = plane.into_parts();
-    Plane::of(Arc::new(data), 0, stride, [0, 0, width, height])
-}
-
-/// The chroma sampling of a decoded frame, when [`Chroma`] can name it.
-/// Sampling factors the frame has but [`Chroma`] cannot say, such as 4:1:1,
-/// are rejected by name here and nowhere else: the decoder reconstructs
-/// every component whatever its factors.
-fn chroma_of(picture: &oc_mjpeg::Picture) -> Result<Chroma, String> {
-    let two_components =
-        || "unsupported MJPEG feature: a frame with two components has no YUV layout".to_string();
-    match picture.sampling.as_slice() {
-        [_] => Ok(Chroma::Monochrome),
-        [luma, cb, cr] => {
-            if cb != cr {
-                return Err(
-                    "unsupported MJPEG feature: chroma components with different sampling factors"
-                        .to_string(),
-                );
-            }
-            let ratio = |max: u8, part: u8| (max % part == 0).then_some(max / part);
-            match (ratio(luma.0, cb.0), ratio(luma.1, cb.1)) {
-                (Some(1), Some(1)) => Ok(Chroma::Yuv444),
-                (Some(2), Some(1)) => Ok(Chroma::Yuv422),
-                (Some(1), Some(2)) => Ok(Chroma::Yuv440),
-                (Some(2), Some(2)) => Ok(Chroma::Yuv420),
-                _ => Err(format!(
-                    "unsupported MJPEG feature: {}x{} luma against {}x{} chroma sampling",
-                    luma.0, luma.1, cb.0, cb.1
-                )),
-            }
+    let size = [0, 0, plane.width(), plane.height()];
+    match plane.bits() {
+        0..=8 => {
+            let (data, stride) = plane.into_parts();
+            Plane::of(Arc::new(data), 0, stride, size)
         }
-        [_, _] => Err(two_components()),
-        _ => Err("unsupported MJPEG feature: a frame with four or more components".to_string()),
+        _ => {
+            let (data, stride) = plane.into_wide_parts();
+            Plane::of(Arc::new(data), 0, stride, size)
+        }
     }
 }
 
@@ -460,39 +549,82 @@ mod tests {
         assert_eq!(planar, fixture("golden/abbreviated.yuv"));
     }
 
+    fn decoded(data: &[u8]) -> Frame {
+        MJPEG.create_with_threads(1).decode(data).unwrap().expect("the frame is shown")
+    }
+
+    fn row(frame: &Frame, component: usize, y: usize) -> Vec<u16> {
+        let plane = frame.plane(component).expect("a plane");
+        (0..plane.width()).map(|x| plane.row(y).get(x)).collect()
+    }
+
     #[test]
-    fn layouts_the_frame_cannot_name_are_refused_by_name() {
-        // oc-mjpeg reconstructs every sampling the specification has;
-        // `Chroma` names four of them. The rest stop at the frame, by name.
-        for (file, message) in [
-            ("exotic/sampling411.jpg", "unsupported MJPEG feature: 4x1 luma against 1x1 chroma sampling"),
-            ("exotic/sampling4x4.jpg", "unsupported MJPEG feature: 4x4 luma against 1x1 chroma sampling"),
-            ("exotic/twocomponents.jpg", "unsupported MJPEG feature: a frame with two components has no YUV layout"),
+    fn every_sampling_has_a_layout() {
+        for (file, chroma, size) in [
+            ("data/sampling440.jpg", Chroma::Yuv440, (32, 16)),
+            ("data/still33x17.jpg", Chroma::Yuv422, (17, 17)),
+            ("exotic/sampling411.jpg", Chroma::Yuv411, (12, 16)),
+            ("exotic/sampling4x4.jpg", Chroma::Yuv410, (8, 8)),
         ] {
-            let mut decoder = MJPEG.create_with_threads(1);
-            assert_eq!(decoder.decode(&fixture(file)).unwrap_err(), message, "{file}");
+            let data = fixture(file);
+            let frame = decoded(&data);
+            let u = frame.u.as_ref().expect("Cb plane");
+            assert_eq!((frame.info.chroma, (u.width(), u.height())), (chroma, size), "{file}");
+            let planes = oc_mjpeg::decode(&data).unwrap().planes;
+            let mut planar = Vec::new();
+            frame.write_planar(&mut planar);
+            assert_eq!(planar, planes.iter().flat_map(|plane| plane.to_packed()).collect::<Vec<_>>());
         }
-        // 4:4:0, 4:2:2 and greyscale have names.
+        let frame = decoded(&fixture("data/gray16.jpg"));
+        assert!(frame.info.chroma == Chroma::Monochrome && frame.u.is_none() && frame.v.is_none());
+        // Three luma samples for each chroma sample have no name: all are there
+        // as often as it takes.
+        let data = fixture("exotic/sampling3x2.jpg");
+        let (frame, picture) = (decoded(&data), oc_mjpeg::decode(&data).unwrap());
+        assert_eq!((frame.info.chroma, frame.info.width, frame.info.height), (Chroma::Yuv444, 33, 17));
+        for y in 0..17 {
+            let of = |n: usize, x: usize, y: usize| u16::from(picture.planes[n].row(y)[x]);
+            assert_eq!(row(&frame, 0, y), (0..33).map(|x| of(0, x, y)).collect::<Vec<_>>());
+            assert_eq!(row(&frame, 1, y), (0..33).map(|x| of(1, x / 3, y * 9 / 17)).collect::<Vec<_>>());
+        }
         let mut decoder = MJPEG.create_with_threads(1);
-        // 32x32 at 4:4:0: the chroma is half as high and as wide.
-        let frame = decoder.decode(&fixture("data/sampling440.jpg")).unwrap().unwrap();
-        assert_eq!(frame.info.chroma, Chroma::Yuv440);
-        let u = frame.u.expect("Cb plane");
-        assert_eq!((u.width(), u.height()), (32, 16));
-        let frame = decoder.decode(&fixture("data/still33x17.jpg")).unwrap().unwrap();
-        assert_eq!(frame.info.chroma, Chroma::Yuv422);
-        let frame = decoder.decode(&fixture("data/gray16.jpg")).unwrap().unwrap();
-        assert_eq!(frame.info.chroma, Chroma::Monochrome);
-        assert!(frame.u.is_none() && frame.v.is_none());
-        // The same frame with several threads: it is handed out like any
-        // other, and the refusal comes back in its turn.
-        let mut threaded = MJPEG.create_with_threads(2);
-        assert!(threaded.decode(&fixture("exotic/sampling411.jpg")).unwrap().is_none());
         assert_eq!(
-            threaded.decode(&fixture("data/still32.jpg")).unwrap_err(),
-            "unsupported MJPEG feature: 4x1 luma against 1x1 chroma sampling"
+            decoder.decode(&fixture("exotic/twocomponents.jpg")).unwrap_err(),
+            "unsupported MJPEG feature: a frame with two components has no YUV layout"
         );
-        assert_eq!(threaded.flush().len(), 1);
+    }
+
+    #[test]
+    fn samples_of_more_bits_stay_as_they_are() {
+        let data = fixture("processes/progressive_12.jpg");
+        let (frame, picture) = (decoded(&data), oc_mjpeg::decode(&data).unwrap());
+        assert_eq!((frame.info.bit_depth, frame.info.chroma), (12, Chroma::Yuv420));
+        for (n, plane) in picture.planes.iter().enumerate() {
+            for y in 0..plane.height() {
+                assert_eq!(row(&frame, n, y), plane.wide_row(y));
+            }
+        }
+    }
+
+    #[test]
+    fn other_colours_become_luma_and_chroma() {
+        let data = fixture("processes/lossless_1_8.jpg");
+        let (frame, picture) = (decoded(&data), oc_mjpeg::decode(&data).unwrap());
+        assert_eq!((frame.info.chroma, frame.info.width, frame.info.height), (Chroma::Yuv444, 37, 26));
+        for y in 0..26 {
+            for x in 0..37 {
+                let [r, g, b] = [0, 1, 2].map(|n| f64::from(picture.planes[n].row(y)[x]));
+                let [luma, cb, cr] = [0, 1, 2].map(|n| f64::from(row(&frame, n, y)[x]));
+                let back = [
+                    luma + 1.402 * (cr - 128.0),
+                    luma - 0.344136 * (cb - 128.0) - 0.714136 * (cr - 128.0),
+                    luma + 1.772 * (cb - 128.0),
+                ];
+                for (light, back) in [r, g, b].iter().zip(back) {
+                    assert!((light - back).abs() < 1.5, "{x}, {y}: {light} {back}");
+                }
+            }
+        }
     }
 
     #[test]

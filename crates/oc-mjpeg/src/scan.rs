@@ -1,6 +1,6 @@
-//! The entropy-coded segment and the data units it is made of: T.81 A.1.1
-//! (the size of each component), A.2.2 and A.2.3 (the data units an MCU
-//! holds), F.2.2 (the decoding of a block) and D.2 (the restart markers).
+//! What the scans of every process share: T.81 A.1.1 (the size of each
+//! component), A.2.2 and A.2.3 (the data units an MCU holds) and D.2 (the
+//! restart markers).
 //!
 //! A scan with one component is non-interleaved: its MCU is one data unit
 //! and the scan covers `ceil(width / 8) * ceil(height / 8)` of them. A scan
@@ -9,13 +9,14 @@
 //! and the blocks of each component therefore cover a little more than the
 //! component when its size is not a multiple of eight. Every component is
 //! decoded into a block-aligned store; [`Plane`](crate::Plane) shows the
-//! part of it that is the picture.
+//! part of it that is the picture. In the lossless process a data unit is one
+//! sample, and the eights are ones.
 
-use crate::bitstream::{BitReader, Segment};
+use crate::bitstream::Segment;
 use crate::error::{Error, Result};
-use crate::huffman::{self, Numbered, Table};
-use crate::marker::{FrameHeader, ScanComponent};
-use crate::zigzag::ZIGZAG;
+use crate::huffman::{self, Numbered};
+use crate::idct;
+use crate::marker::{FrameHeader, Process, ScanComponent, ScanHeader};
 
 /// The samples of one component: the part that is the picture, in a store
 /// with whole 8x8 blocks.
@@ -23,9 +24,14 @@ use crate::zigzag::ZIGZAG;
 pub struct Plane {
     width: usize,
     height: usize,
-    /// Samples from one row to the next in [`Plane::data`].
+    /// Samples from one row to the next in the store.
     stride: usize,
+    /// Bits of a sample.
+    bits: u8,
+    /// The samples if they have up to eight bits, and else nothing.
     data: Vec<u8>,
+    /// The samples if they have more.
+    wide: Vec<u16>,
 }
 
 impl Plane {
@@ -44,27 +50,52 @@ impl Plane {
         self.stride
     }
 
-    /// The whole block-aligned store, `stride` bytes per row.
+    /// Bits of a sample.
+    pub fn bits(&self) -> u8 {
+        self.bits
+    }
+
+    /// The whole block-aligned store, `stride` bytes per row. Empty for
+    /// samples of more than eight bits.
     pub fn data(&self) -> &[u8] {
         &self.data
+    }
+
+    /// The whole store for samples of more than eight bits, and else empty.
+    pub fn wide_data(&self) -> &[u16] {
+        &self.wide
     }
 
     /// Row `y` of the component.
     ///
     /// # Panics
-    /// If there is no such row.
+    /// If there is no such row, or samples have more than eight bits.
     pub fn row(&self, y: usize) -> &[u8] {
         assert!(y < self.height, "row {y} of a plane of {}", self.height);
         let start = y * self.stride;
         &self.data[start..start + self.width]
     }
 
+    /// [`Plane::row`] for samples of more than eight bits.
+    ///
+    /// # Panics
+    /// If there is no such row, or samples have up to eight bits.
+    pub fn wide_row(&self, y: usize) -> &[u16] {
+        assert!(y < self.height, "row {y} of a plane of {}", self.height);
+        let start = y * self.stride;
+        &self.wide[start..start + self.width]
+    }
+
     /// The rows of the component, without the padding, one after the
-    /// other.
+    /// other. Samples of more than eight bits take two bytes, the low one
+    /// first.
     pub fn to_packed(&self) -> Vec<u8> {
-        let mut packed = Vec::with_capacity(self.width * self.height);
+        let mut packed = Vec::with_capacity(self.width * self.height * self.bits.div_ceil(8) as usize);
         for y in 0..self.height {
-            packed.extend_from_slice(self.row(y));
+            match self.bits {
+                0..=8 => packed.extend_from_slice(self.row(y)),
+                _ => packed.extend(self.wide_row(y).iter().flat_map(|sample| sample.to_le_bytes())),
+            }
         }
         packed
     }
@@ -75,28 +106,78 @@ impl Plane {
         (self.data, self.stride)
     }
 
+    /// [`Plane::into_parts`] for samples of more than eight bits.
+    pub fn into_wide_parts(self) -> (Vec<u16>, usize) {
+        (self.wide, self.stride)
+    }
+
     /// Two fields as one picture, `top` with the lines 0, 2 and so on. One
     /// of a picture with an odd number of lines may have a line more.
     pub(crate) fn weave(top: &Plane, bottom: &Plane, height: usize) -> Plane {
-        let width = top.width;
-        let mut data = Vec::with_capacity(width * height);
-        for y in 0..height {
-            let field = if y % 2 == 0 { top } else { bottom };
-            data.extend_from_slice(field.row((y / 2).min(field.height - 1)));
+        fn lines<'a, T: Copy + 'a>(height: usize, line: impl Fn(usize) -> &'a [T]) -> Vec<T> {
+            (0..height).flat_map(line).copied().collect()
         }
-        Plane { width, height, stride: width, data }
+        let field = |y: usize| {
+            let field = if y % 2 == 0 { top } else { bottom };
+            (field, (y / 2).min(field.height - 1))
+        };
+        let (data, wide) = match top.bits {
+            0..=8 => (lines(height, |y| field(y).0.row(field(y).1)), Vec::new()),
+            _ => (Vec::new(), lines(height, |y| field(y).0.wide_row(field(y).1))),
+        };
+        let width = top.width;
+        Plane { width, height, stride: width, bits: top.bits, data, wide }
     }
 
     /// Makes all of it grey.
     pub(crate) fn clear(&mut self) {
-        self.data.fill(GREY);
+        self.data.fill((1u16 << (self.bits - 1)) as u8);
+        self.wide.fill(1 << (self.bits - 1));
     }
 
-    fn blit(&mut self, x: usize, y: usize, samples: &[u8; 64]) {
-        for row in 0..8 {
-            let at = (y + row) * self.stride + x;
-            self.data[at..at + 8].copy_from_slice(&samples[row * 8..row * 8 + 8]);
+    /// Puts the samples of a data unit to its column and row.
+    pub(crate) fn reconstruct(
+        &mut self,
+        x: usize,
+        y: usize,
+        coef: &[i32; 64],
+        transform: &mut impl FnMut(&[i32; 64], &mut [u8; 64]),
+    ) {
+        if self.bits == 8 {
+            let mut samples = [0u8; 64];
+            transform(coef, &mut samples);
+            blit(&mut self.data, self.stride, (x, y), &samples);
+        } else {
+            let mut samples = [0u16; 64];
+            idct::inverse_12(coef, &mut samples);
+            blit(&mut self.wide, self.stride, (x, y), &samples);
         }
+    }
+
+    /// Makes a data unit grey.
+    pub(crate) fn blank(&mut self, x: usize, y: usize) {
+        if self.bits == 8 {
+            blit(&mut self.data, self.stride, (x, y), &[128; 64]);
+        } else {
+            blit(&mut self.wide, self.stride, (x, y), &[1 << (self.bits - 1); 64]);
+        }
+    }
+
+    /// The samples of a lossless scan, `shift` bits further up.
+    pub(crate) fn take(&mut self, samples: &[u16], shift: u8) {
+        for (to, &from) in self.data.iter_mut().zip(samples) {
+            *to = (from << shift) as u8;
+        }
+        for (to, &from) in self.wide.iter_mut().zip(samples) {
+            *to = from << shift;
+        }
+    }
+}
+
+fn blit<T: Copy>(data: &mut [T], stride: usize, (x, y): (usize, usize), samples: &[T; 64]) {
+    for (row, samples) in samples.chunks_exact(8).enumerate() {
+        let at = (y * 8 + row) * stride + x * 8;
+        data[at..at + 8].copy_from_slice(samples);
     }
 }
 
@@ -107,6 +188,7 @@ pub(crate) struct Layout {
     pub mcus_x: usize,
     pub mcus_y: usize,
     pub components: Vec<ComponentLayout>,
+    bits: u8,
 }
 
 /// Where a component's data units go.
@@ -117,7 +199,7 @@ pub(crate) struct ComponentLayout {
     /// Samples across and rows down, as displayed.
     pub width: usize,
     pub height: usize,
-    /// Samples across and rows down in the store, whole blocks.
+    /// Samples across and rows down in the store, whole data units.
     pub stride: usize,
     pub rows: usize,
     /// Data units across and down the component, as a non-interleaved
@@ -131,29 +213,26 @@ impl Layout {
         let horizontal_max = frame.components.iter().map(|c| c.horizontal).max().unwrap_or(1) as usize;
         let vertical_max = frame.components.iter().map(|c| c.vertical).max().unwrap_or(1) as usize;
         let (width, height) = (frame.width as usize, frame.height as usize);
-        let mcus_x = width.div_ceil(8 * horizontal_max);
-        let mcus_y = height.div_ceil(8 * vertical_max);
+        // Samples across and down a data unit.
+        let unit = if frame.process == Process::Lossless { 1 } else { 8 };
+        let mcus_x = width.div_ceil(unit * horizontal_max);
+        let mcus_y = height.div_ceil(unit * vertical_max);
         let components = frame
             .components
             .iter()
             .map(|component| {
                 let (horizontal, vertical) = (component.horizontal as usize, component.vertical as usize);
-                // A.1.1: Xj is ceil(X * Hj / Hmax), and Yj is 1 for every
-                // component when the frame has one line.
+                // A.1.1: Xj is ceil(X * Hj / Hmax).
                 let component_width = (width * horizontal).div_ceil(horizontal_max);
-                let component_height = if height == 1 {
-                    1
-                } else {
-                    (height * vertical).div_ceil(vertical_max)
-                };
-                let (blocks_x, blocks_y) = (component_width.div_ceil(8), component_height.div_ceil(8));
+                let component_height = (height * vertical).div_ceil(vertical_max);
+                let (blocks_x, blocks_y) = (component_width.div_ceil(unit), component_height.div_ceil(unit));
                 ComponentLayout {
                     horizontal: component.horizontal,
                     vertical: component.vertical,
                     width: component_width,
                     height: component_height,
-                    stride: 8 * (mcus_x * horizontal).max(blocks_x),
-                    rows: 8 * (mcus_y * vertical).max(blocks_y),
+                    stride: unit * (mcus_x * horizontal).max(blocks_x),
+                    rows: unit * (mcus_y * vertical).max(blocks_y),
                     blocks_x,
                     blocks_y,
                 }
@@ -163,6 +242,7 @@ impl Layout {
             mcus_x,
             mcus_y,
             components,
+            bits: frame.precision,
         }
     }
 
@@ -192,11 +272,17 @@ impl Layout {
     pub fn planes(&self) -> Vec<Plane> {
         self.components
             .iter()
-            .map(|component| Plane {
-                width: component.width,
-                height: component.height,
-                stride: component.stride,
-                data: vec![0; component.stride * component.rows],
+            .map(|component| {
+                let size = component.stride * component.rows;
+                let (narrow, wide) = if self.bits > 8 { (0, size) } else { (size, 0) };
+                Plane {
+                    width: component.width,
+                    height: component.height,
+                    stride: component.stride,
+                    bits: self.bits,
+                    data: vec![0; narrow],
+                    wide: vec![0; wide],
+                }
             })
             .collect()
     }
@@ -208,6 +294,10 @@ pub(crate) struct Tables {
     pub quant: [Option<[u16; 64]>; 4],
     pub dc: Numbered,
     pub ac: Numbered,
+    /// The conditioning of arithmetic coding: `L` and `U` for DC differences
+    /// (F.1.4.4.1.4), and `Kx` for AC coefficients (F.1.4.4.2.1).
+    pub dc_bounds: [(u8, u8); 4],
+    pub ac_bounds: [u8; 4],
 }
 
 impl Default for Tables {
@@ -217,6 +307,8 @@ impl Default for Tables {
             quant: [None; 4],
             dc,
             ac,
+            dc_bounds: [(0, 1); 4],
+            ac_bounds: [5; 4],
         }
     }
 }
@@ -224,7 +316,7 @@ impl Default for Tables {
 /// EXTEND (T.81 F.2.2.1, Figure F.12): the magnitude `V` of `s` bits is
 /// negative when its first bit is 0, and then by one more than it looks.
 #[inline]
-fn extend(value: u32, s: u32) -> i32 {
+pub(crate) fn extend(value: u32, s: u32) -> i32 {
     if value < 1 << (s - 1) {
         value as i32 - ((1 << s) - 1)
     } else {
@@ -232,94 +324,30 @@ fn extend(value: u32, s: u32) -> i32 {
     }
 }
 
-/// Decodes one data unit (F.2.2.1 and F.2.2.2) into dequantized
-/// coefficients by natural index. `predictor` is the DC of the data unit
-/// coded before this one in the scan, modulo 2^16.
-fn decode_block(
-    reader: &mut BitReader,
-    dc: &Table,
-    ac: &Table,
-    predictor: &mut i32,
-    quant: &[u16; 64],
-    coef: &mut [i32; 64],
-) -> Result<()> {
-    coef.fill(0);
-    let category = dc.decode(reader)?.0 as u32;
-    // Table F.1: an 8-bit DC difference has at most 11 bits.
-    if category > 11 {
-        return Err(Error::Malformed("DC magnitude category above 11"));
-    }
-    let difference = if category == 0 {
-        0
-    } else {
-        extend(reader.receive(category), category)
-    };
-    *predictor = i16::wrapping_add(*predictor as i16, difference as i16) as i32;
-    coef[0] = *predictor * quant[0] as i32;
-
-    let mut k = 1usize;
-    while k < 64 {
-        let run_size = ac.decode(reader)?.0;
-        let run = (run_size >> 4) as usize;
-        let size = (run_size & 15) as u32;
-        if size == 0 {
-            // ZRL skips sixteen zeros; anything else ends the block.
-            if run != 15 {
-                break;
-            }
-            k += 16;
-            continue;
-        }
-        // Table F.2: an 8-bit AC coefficient has at most 10 bits.
-        if size > 10 {
-            return Err(Error::Malformed("AC magnitude category above 10"));
-        }
-        k += run;
-        if k > 63 {
-            return Err(Error::Malformed("AC coefficient index beyond 63"));
-        }
-        let index = ZIGZAG[k] as usize;
-        coef[index] = extend(reader.receive(size), size) * quant[index] as i32;
-        k += 1;
-    }
-    Ok(())
+/// Decodes the MCUs of one scan.
+pub(crate) trait Coder {
+    /// Begins a restart interval, or the scan. Its data are the bits from
+    /// `from` to `to` of the segment, whole bytes.
+    fn start(&mut self, from: usize, to: usize);
+    /// The next MCU, which is this one.
+    fn decode(&mut self, mcu_x: usize, mcu_y: usize) -> Result<()>;
+    /// An MCU that cannot be decoded.
+    fn lose(&mut self, mcu_x: usize, mcu_y: usize);
 }
 
-/// Decodes one scan into the planes. The segment is the one that follows
-/// the scan header; `restart_interval` the one in force, in MCUs. Every
-/// data unit comes out of `transform`, which takes its dequantized
-/// coefficients by natural index and fills its samples in raster order.
+/// Decodes a scan of `mcus_x` by `mcus_y` MCUs. The segment is the one that
+/// follows the scan header; `restart_interval` the one in force, in MCUs.
 ///
 /// Where damage is tolerated, decoding goes on at the next restart marker
 /// (T.81 D.2): the markers are numbered modulo eight, so the number of the
-/// one that is there says how many are missing. What was lost is grey.
-#[allow(clippy::too_many_arguments)]
+/// one that is there says how many are missing.
 pub(crate) fn decode_scan(
-    scan: &[ScanComponent],
-    frame: &FrameHeader,
-    layout: &Layout,
+    (mcus_x, mcus_y): (usize, usize),
     restart_interval: usize,
-    tables: &Tables,
     segment: &Segment,
-    planes: &mut [Plane],
-    transform: &mut impl FnMut(&[i32; 64], &mut [u8; 64]),
     damage: &mut Damage,
+    coder: &mut dyn Coder,
 ) -> Result<()> {
-    let mut parts = Vec::with_capacity(scan.len());
-    for component in scan {
-        let quant = tables.quant[frame.components[component.index].quant_table as usize]
-            .as_ref()
-            .ok_or(Error::Malformed("component uses a quantization table that is not defined"))?;
-        let dc = tables.dc[component.dc_table as usize]
-            .as_deref()
-            .ok_or(Error::Malformed("scan uses a DC Huffman table that is not defined"))?;
-        let ac = tables.ac[component.ac_table as usize]
-            .as_deref()
-            .ok_or(Error::Malformed("scan uses an AC Huffman table that is not defined"))?;
-        let part = ScanPart::new(component.index, &layout.components[component.index], scan.len() > 1);
-        parts.push((part, quant, dc, ac));
-    }
-    let (mcus_x, mcus_y) = layout.scan_grid(scan);
     let mcus = mcus_x * mcus_y;
     let interval = match restart_interval {
         0 => mcus,
@@ -330,44 +358,25 @@ pub(crate) fn decode_scan(
         }
         interval => interval,
     };
-
-    let mut reader = BitReader::new(&segment.bytes);
-    let mut coef = [0i32; 64];
-    let mut samples = [0u8; 64];
     let mut markers = &segment.restarts[..];
     let mut first = 0usize;
+    let mut from = 0;
     // D.2: the first restart marker is RST0, and they count on from there.
     let mut expected = 0u8;
     loop {
         let end = mcus.min(first.saturating_add(interval));
-        let limit = match markers.first() {
+        let to = match markers.first() {
             Some(&(marker_at, _)) if restart_interval != 0 => marker_at,
             _ => segment.bytes.len() * 8,
         };
-        let mut predictors = [0i32; 4];
-        let mut decode_mcu = |mcu: usize| -> Result<()> {
-            let (mcu_x, mcu_y) = (mcu % mcus_x, mcu / mcus_x);
-            for (n, (part, quant, dc, ac)) in parts.iter().enumerate() {
-                for (x, y) in part.blocks(mcu_x, mcu_y) {
-                    decode_block(&mut reader, dc, ac, &mut predictors[n], quant, &mut coef)?;
-                    if reader.position() > limit {
-                        return Err(Error::Truncated(if limit == segment.bytes.len() * 8 {
-                            "entropy-coded segment"
-                        } else {
-                            "entropy-coded segment before a restart marker"
-                        }));
-                    }
-                    transform(&coef, &mut samples);
-                    planes[part.index].blit(x * 8, y * 8, &samples);
-                }
-            }
-            Ok(())
-        };
-        let failed = (first..end).find_map(|mcu| decode_mcu(mcu).err().map(|error| (mcu, error)));
+        coder.start(from, to);
         let mut lost = end..end;
-        if let Some((mcu, error)) = failed {
-            damage.note(error)?;
-            lost.start = mcu;
+        for mcu in first..end {
+            if let Err(error) = coder.decode(mcu % mcus_x, mcu / mcus_x) {
+                damage.note(error)?;
+                lost.start = mcu;
+                break;
+            }
         }
 
         // The marker that ends the interval. One of the two numbers before the
@@ -398,27 +407,19 @@ pub(crate) fn decode_scan(
         };
         first = mcus.min(end.saturating_add(missing.saturating_mul(interval)));
         lost.end = first;
-        for (part, ..) in &parts {
-            for mcu in lost.clone() {
-                for (x, y) in part.blocks(mcu % mcus_x, mcu / mcus_x) {
-                    planes[part.index].blit(x * 8, y * 8, &[GREY; 64]);
-                }
-            }
+        for mcu in lost {
+            coder.lose(mcu % mcus_x, mcu / mcus_x);
         }
         if first == mcus {
             return Ok(());
         }
         expected = (expected + missing as u8 + 1) & 7;
         if let Some((&(marker_at, _), after)) = markers.split_first() {
-            reader.set_position(marker_at);
+            from = marker_at;
             markers = after;
         }
     }
 }
-
-/// The sample of a data unit without coefficients (the level shift of T.81
-/// A.3.1).
-pub(crate) const GREY: u8 = 128;
 
 /// What to do about damaged data: give up, or remember the first problem and
 /// go on.
@@ -439,24 +440,26 @@ impl Damage {
 }
 
 /// The data units of one component in the MCUs of a scan (A.2.2, A.2.3).
-struct ScanPart {
-    index: usize,
-    across: usize,
-    down: usize,
+pub(crate) struct ScanPart {
+    pub index: usize,
+    pub across: usize,
+    pub down: usize,
 }
 
 impl ScanPart {
-    fn new(index: usize, component: &ComponentLayout, interleaved: bool) -> ScanPart {
-        let (across, down) = match interleaved {
-            true => (component.horizontal as usize, component.vertical as usize),
-            false => (1, 1),
+    pub fn of(component: &ScanComponent, layout: &Layout, scan: &ScanHeader) -> ScanPart {
+        let index = component.index;
+        let component = &layout.components[index];
+        let (across, down) = match scan.components.len() {
+            1 => (1, 1),
+            _ => (component.horizontal as usize, component.vertical as usize),
         };
         ScanPart { index, across, down }
     }
 
     /// Column and row of each, in the order they are coded in.
     #[inline]
-    fn blocks(&self, mcu_x: usize, mcu_y: usize) -> impl Iterator<Item = (usize, usize)> {
+    pub fn blocks(&self, mcu_x: usize, mcu_y: usize) -> impl Iterator<Item = (usize, usize)> {
         let (across, down) = (self.across, self.down);
         (0..down).flat_map(move |y| (0..across).map(move |x| (mcu_x * across + x, mcu_y * down + y)))
     }
@@ -494,6 +497,7 @@ mod tests {
                 })
                 .collect(),
             process: crate::Process::Baseline,
+            arithmetic: false,
             precision: 8,
             jfif: None,
             avi1: None,
@@ -564,10 +568,11 @@ mod tests {
     }
 
     #[test]
-    fn plane_blit_keeps_the_stride() {
-        let mut plane = Plane { width: 10, height: 8, stride: 16, data: vec![0; 16 * 8] };
+    fn a_data_unit_keeps_the_stride() {
+        let layout = layout_of(10, 8, &[(1, 1)]);
+        let mut plane = layout.planes().remove(0);
         let samples: [u8; 64] = std::array::from_fn(|i| (i % 8 + 10 * (i / 8)) as u8);
-        plane.blit(8, 0, &samples);
+        plane.reconstruct(1, 0, &[0; 64], &mut |_, out| *out = samples);
         assert_eq!(&plane.row(0)[..10], &[0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
         assert_eq!(plane.row(1)[9], 11);
         assert_eq!(plane.row(7)[9], 71);
