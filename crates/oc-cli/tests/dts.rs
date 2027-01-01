@@ -7,11 +7,13 @@ mod writer;
 
 use std::path::PathBuf;
 
-use oc_cli::dts::{describe, Info};
+use oc_cli::dts::{asset_name, describe, Info};
 use oc_cli::sound::{self, Codec, Played, Track};
 use oc_dts::{Options, Profile};
 use oc_mkv::mux::{mux, MuxSample, MuxTrack};
-use writer::{core_frame, lossless_substream, xll_frame, CoreChannel, Random, Start};
+use writer::{
+    core_frame, lossless_substream, substream, xll_frame, AssetSpec, CoreChannel, Random, Start,
+};
 
 const FRAMES: usize = 5;
 
@@ -194,6 +196,56 @@ fn two_bands_make_a_192_khz_file() {
 }
 
 #[test]
+fn one_asset_of_several_or_a_mix_of_them() {
+    let film = AssetSpec::new(xll_frame(&source(0), 0x3f, 24, 12), 6, 24);
+    let mut comment = AssetSpec::new(xll_frame(&source(1)[..1], 0x01, 24, 12), 1, 24);
+    comment.index = 1;
+    comment.kind = Some((3, *b"eng"));
+    // The film as it is, and the comment 6 dB lower in C.
+    let gains = [
+        (0, 1),
+        (30, 6),
+        (2, 2),
+        (7, 3),
+        (0, 1),
+        (61, 6),
+        (1, 6),
+        (49, 6),
+    ];
+    comment.mix = Some(gains.to_vec());
+    let unit = substream(0, &[film, comment], &[&[0b01], &[0b11]], &[0x0f]);
+    let file = [&unit[..]; 3].concat();
+    let found = sound::probe_dts(Box::new(std::io::Cursor::new(file.clone()))).unwrap();
+    let contents = found.unwrap().info.unwrap().contents;
+    assert_eq!(contents.presentations, [vec![0], vec![0, 1]]);
+    let name = asset_name(contents.assets[1].as_ref());
+    assert_eq!(name, "comments, eng, 1 ch, 48000 Hz, 24 bit");
+
+    for (asset, presentation, channels) in [(0, None, 6), (1, None, 1), (0, Some(1), 6)] {
+        let options = Options {
+            asset,
+            presentation,
+            ..Options::default()
+        };
+        let options = sound::Options {
+            dts: options,
+            ..sound::Options::default()
+        };
+        let file = Box::new(std::io::Cursor::new(file.clone()));
+        let mut track = sound::open_with(file, options).unwrap().unwrap();
+        assert_eq!(track.channels, channels);
+        let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("assets");
+        let played = track.write(&path, false).unwrap();
+        assert_eq!((played.frames, played.is_whole()), (3072, true));
+        std::fs::remove_file(&path).unwrap();
+        let Codec::Dts(dts) = &track.codec else {
+            panic!("another codec");
+        };
+        assert_eq!(dts.notes().len(), presentation.is_none() as usize);
+    }
+}
+
+#[test]
 fn a_damaged_unit_is_silence_of_its_length() {
     let mut units = lossless_units(12);
     // In the header of the lossless frame, which has a checksum.
@@ -271,6 +323,26 @@ fn units_before_the_first_frame_are_silence_without_being_damaged() {
     let late = [&units[..2], &core_units(1), &units[2..]].concat();
     let (played, _, _) = decode("late", &matroska(&late), false).unwrap();
     assert_eq!((played.good, played.damaged), (5, 1));
+}
+
+#[test]
+fn another_format_goes_on_in_another_file() {
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("formats.wav");
+    let second = sound::part_path(&path, 2);
+    let _ = std::fs::remove_file(&second);
+    let lossless = lossless_units(12);
+    let units = [&lossless[..], &lossless, &core_units(9)].concat();
+    let mut track = open(&matroska(&units)).unwrap().unwrap();
+    let played = track.write(&path, false).unwrap();
+    assert!(played.is_whole());
+    assert_eq!((played.parts, played.frames), (2, 10 * 1024 + 9 * 512));
+    let first = std::fs::read(&path).unwrap();
+    let frames = (0..FRAMES).chain(0..FRAMES);
+    assert!(samples(&first) == expected(frames.map(Some)));
+    let index = oc_wav::Index::open(&mut std::fs::File::open(&second).unwrap()).unwrap();
+    assert_eq!((index.channels, index.data.1), (3, 9 * 512 * 3 * 3));
+    std::fs::remove_file(&path).unwrap();
+    std::fs::remove_file(&second).unwrap();
 }
 
 #[test]

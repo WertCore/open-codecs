@@ -55,6 +55,38 @@ impl Seek for Pieces {
     }
 }
 
+/// Streams of other formats, for the middle of a file.
+const OTHERS: [&[u8]; 4] = [
+    include_bytes!("../../oc-ac3/tests/data/version_10.ac3"),
+    include_bytes!("../../oc-ac3/tests/data/version_9.ac3"),
+    include_bytes!("../../oc-ac3/tests/data/blocks_2.ec3"),
+    include_bytes!("../../oc-mp3/tests/data/short.mp3"),
+];
+
+/// Changes one byte behind every sync word in a part of the file, which gives the
+/// frames there another format.
+fn change_format(file: &mut [u8], at: usize, random: &mut Random) {
+    let sync = random.pick(&[
+        [0xFF, 0xF1],
+        [0xFF, 0xFB],
+        [0xFF, 0xF8],
+        [0x0B, 0x77],
+        [0x7F, 0xFE],
+    ]);
+    let (place, value) = (2 + random.below(6), random.below(256) as u8);
+    let (end, every) = (at + random.below(40_000), 1 + random.below(3));
+    let end = end.min(file.len().saturating_sub(8));
+    let mut count = 0;
+    for start in at..end {
+        if file[start..start + 2] == sync {
+            count += 1;
+            if count % every == 0 {
+                file[start + place] = value;
+            }
+        }
+    }
+}
+
 fn damage(file: &[u8], random: &mut Random) -> Vec<u8> {
     let mut file = file.to_vec();
     for _ in 0..random.below(5) {
@@ -72,7 +104,7 @@ fn damage(file: &[u8], random: &mut Random) -> Vec<u8> {
             }
             _ => random.below(len),
         };
-        match random.below(6) {
+        match random.below(9) {
             0 | 1 => random.hit(&mut file[at..], 24),
             2 => {
                 let value = random.pick(&[0, 1, 2, 8, 0x7FFF_FFFF, 0x8000_0000, u32::MAX, 1 << 20]);
@@ -89,13 +121,34 @@ fn damage(file: &[u8], random: &mut Random) -> Vec<u8> {
                 let to = random.below(len);
                 file.splice(to..to, again);
             }
-            _ => file.truncate(at),
+            5 => file.truncate(at),
+            6 | 7 => change_format(&mut file, at, random),
+            _ => {
+                let other = random.pick(&OTHERS);
+                file.splice(at..at, other[..random.below(other.len())].iter().copied());
+            }
         }
         if file.is_empty() {
             break;
         }
     }
     file
+}
+
+/// The files of an output, which are removed.
+fn take_parts(path: &std::path::Path) -> Vec<Vec<u8>> {
+    let mut parts = Vec::new();
+    loop {
+        let path = match parts.len() as u32 {
+            0 => path.to_path_buf(),
+            before => oc_cli::sound::part_path(path, before + 1),
+        };
+        let Ok(output) = std::fs::read(&path) else {
+            return parts;
+        };
+        std::fs::remove_file(&path).expect("remove the output");
+        parts.push(output);
+    }
 }
 
 fn decode(file: &[u8], threads: usize) -> Outcome {
@@ -111,7 +164,13 @@ fn decode(file: &[u8], threads: usize) -> Outcome {
     MOST.store(before, Relaxed);
     let result = match oc_cli::sound::open(Box::new(source)) {
         Ok(None) => Err("nothing for this reader".to_string()),
-        Ok(Some(mut track)) => track.write(&path, false).map(|played| (played, track)),
+        Ok(Some(mut track)) => {
+            // Some are not played from the start.
+            if file.len() % 3 == 0 {
+                track.cut(file.len() as u64 * 7 % 20_000, None);
+            }
+            track.write(&path, false).map(|played| (played, track))
+        }
         Err(error) => Err(error),
     };
     let memory = MOST.load(Relaxed) - before;
@@ -119,23 +178,34 @@ fn decode(file: &[u8], threads: usize) -> Outcome {
     assert!(memory <= 100 * file.len() + TABLES, "{memory} bytes");
     match result {
         Ok((played, track)) => {
-            let output = std::fs::read(&path).expect("the output");
-            std::fs::remove_file(&path).expect("remove the output");
-            OUTPUT.fetch_max(output.len() * 1000 / (file.len() + 10_000), Relaxed);
-            let wave = oc_wav::Index::open(&mut Cursor::new(&output)).expect("a WAVE file");
-            assert_eq!(wave.channels as usize, track.channels);
-            let frame = wave.format.bytes() * track.channels;
-            assert_eq!(wave.data.1, played.frames * frame as u64);
+            let parts = take_parts(&path);
+            assert_eq!(parts.len() as u32, played.parts);
+            let size: usize = parts.iter().map(Vec::len).sum();
+            OUTPUT.fetch_max(size * 1000 / (file.len() + 10_000), Relaxed);
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            hasher.write(&output);
+            let mut frames = 0;
+            for output in &parts {
+                let wave = oc_wav::Index::open(&mut Cursor::new(output)).expect("a WAVE file");
+                // A later format can be the first that is heard.
+                let same = wave.channels as usize == track.channels;
+                let changes = [
+                    "FLAC", "MP", "Opus", "Vorbis", "AC-3", "E-AC-3", "AAC", "DTS",
+                ];
+                let name = track.codec.name();
+                assert!(same || changes.iter().any(|codec| name.starts_with(codec)));
+                let frame = wave.format.bytes() * wave.channels as usize;
+                assert_eq!(wave.data.1 % frame as u64, 0);
+                frames += wave.data.1 / frame as u64;
+                hasher.write(output);
+            }
+            assert_eq!(frames, played.frames);
             outcome.pictures.push(hasher.finish());
             outcome.errors.extend(played.first_error.clone());
             outcome.errors.push(format!("{played:?}"));
         }
         Err(error) => {
             // There is a file if there was sound before the error, and it is whole.
-            if let Ok(output) = std::fs::read(&path) {
-                std::fs::remove_file(&path).expect("remove the output");
+            for output in take_parts(&path) {
                 let wave = oc_wav::Index::open(&mut Cursor::new(&output)).expect("a WAVE file");
                 assert!(wave.data.1 > 0 && !wave.cut, "{error}");
             }

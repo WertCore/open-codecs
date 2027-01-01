@@ -104,18 +104,11 @@ impl FrameHeader {
     }
 
     /// How many 32 sample synthesis time slots one frame covers.  Layer I
-    /// carries 12 slots per subband, Layer II 36 for MPEG-1 and 18 for the low
-    /// sampling frequency versions, Layer III 18.
+    /// carries 12 slots per subband, Layer II 36, Layer III 18.
     pub fn synthesis_slots(&self) -> usize {
         match self.layer {
             Layer::Layer1 => 12,
-            Layer::Layer2 => {
-                if self.version == Version::Mpeg1 {
-                    36
-                } else {
-                    18
-                }
-            }
+            Layer::Layer2 => 36,
             Layer::Layer3 => 18,
         }
     }
@@ -178,7 +171,8 @@ impl FrameHeader {
         let crc = ((word >> 16) & 1) == 0;
         let samples_per_frame = match layer {
             Layer::Layer1 => 384,
-            Layer::Layer2 | Layer::Layer3 => {
+            Layer::Layer2 => 1152,
+            Layer::Layer3 => {
                 if mpeg1 {
                     1152
                 } else {
@@ -225,9 +219,9 @@ impl FrameHeader {
 /// The frame length in bytes.
 ///
 /// Layer I packs four bytes per subband group, so its formula is
-/// `(12 * bitrate / rate + padding) * 4`; Layers II and III use
-/// `144 * bitrate / rate + padding` for MPEG-1 and half that for the low
-/// sampling frequency versions, because they carry half as many samples.
+/// `(12 * bitrate / rate + padding) * 4`. The others use
+/// `144 * bitrate / rate + padding`, and Layer III half that for the low
+/// sampling frequency versions, because it carries half as many samples then.
 fn frame_length(
     layer: Layer,
     version: Version,
@@ -239,10 +233,8 @@ fn frame_length(
     let rate = sample_rate as usize;
     match layer {
         Layer::Layer1 => (12 * bitrate / rate + padding as usize) * 4,
-        _ => {
-            let slots = if version == Version::Mpeg1 { 144 } else { 72 };
-            slots * bitrate / rate + padding as usize
-        }
+        Layer::Layer3 if version != Version::Mpeg1 => 72 * bitrate / rate + padding as usize,
+        _ => 144 * bitrate / rate + padding as usize,
     }
 }
 
@@ -374,15 +366,16 @@ mod tests {
     }
 
     #[test]
-    fn layer_two_mpeg2_is_half_length() {
+    fn layer_two_mpeg2_is_as_long_as_mpeg1() {
+        // ISO/IEC 13818-3 only adds rates: a frame still has 1152 samples.
         // 0xFFF58004: MPEG-2 Layer II, 64 kbps, 22.05 kHz, stereo.
         let header = FrameHeader::parse(&[0xff, 0xf5, 0x80, 0x04]).unwrap();
         assert_eq!(header.version, Version::Mpeg2);
         assert_eq!(header.layer, Layer::Layer2);
         assert_eq!(header.bitrate_kbps, 64);
-        assert_eq!(header.frame_len, 72 * 64_000 / 22050);
-        assert_eq!(header.samples_per_frame, 576);
-        assert_eq!(header.synthesis_slots(), 18);
+        assert_eq!(header.frame_len, 144 * 64_000 / 22050);
+        assert_eq!(header.samples_per_frame, 1152);
+        assert_eq!(header.synthesis_slots(), 36);
     }
 
     #[test]

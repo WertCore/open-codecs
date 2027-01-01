@@ -8,6 +8,8 @@
 //! * [`substream`] - extension substreams and audio assets (7);
 //! * `xll` - the lossless extension of DTS-HD Master Audio (8);
 //! * `synthesis` - the filter banks (C.3.6, C.3.7);
+//! * `output` - dynamic range, dialogue level and stereo from more channels;
+//! * `presentation` - several audio assets, one of them or a mix (7.3, C.5 to C.7);
 //! * [`stream`] - access units in raw streams and `.dtshd` files.
 
 mod bands;
@@ -20,6 +22,8 @@ mod huffman;
 mod layout;
 mod lossless;
 mod measured;
+mod output;
+mod presentation;
 mod smoothing;
 pub mod stream;
 mod subband;
@@ -28,7 +32,8 @@ mod synthesis;
 mod tables;
 mod xll;
 
-pub use decoder::{Decoder, Frame, Options, Profile, Samples};
+pub use decoder::{Decoder, Downmix, Frame, Options, Profile, Samples};
+pub use presentation::Contents;
 
 use std::fmt;
 
@@ -99,7 +104,7 @@ impl DownmixKind {
 /// Downmix coefficients carried in the stream: for each output, one per coded
 /// channel in stream order with the LFE channel last, scaled by 2^15.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Downmix {
+pub(crate) struct Coefficients {
     pub kind: DownmixKind,
     pub coefficients: Vec<i32>,
 }

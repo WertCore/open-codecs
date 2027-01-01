@@ -24,6 +24,10 @@
 use std::collections::HashMap;
 use std::fmt;
 
+mod places;
+
+pub use places::{find_sound, Sound};
+
 const AVIF_HASINDEX: u32 = 0x10;
 const AVISF_DISABLED: u32 = 0x01;
 
@@ -171,7 +175,8 @@ impl Codec {
     }
 
     /// Stable short name, also used as the `oc-codecs` registry id for codecs
-    /// the registry ships (`"hevc"`, `"avc"`, `"vp8"`, `"vp9"`, `"av1"`).
+    /// the registry ships (`"hevc"`, `"avc"`, `"vp8"`, `"vp9"`, `"av1"`,
+    /// `"mjpeg"`).
     pub fn name(self) -> &'static str {
         match self {
             Codec::Avc => "avc",
@@ -199,6 +204,7 @@ impl Codec {
             Codec::Vp8 => Some("vp8"),
             Codec::Vp9 => Some("vp9"),
             Codec::Av1 => Some("av1"),
+            Codec::Mjpeg => Some("mjpeg"),
             _ => None,
         }
     }
@@ -315,6 +321,13 @@ pub struct Track<'a> {
 }
 
 impl<'a> Track<'a> {
+    /// The format tag of sound, of `WAVE_FORMAT_EXTENSIBLE` that of the format inside.
+    pub fn inner_format_tag(&self) -> u16 {
+        let inside = self.format.get(18..).and_then(sub_format);
+        let inside = inside.filter(|_| self.format_tag == 0xFFFE);
+        inside.unwrap_or(self.format_tag)
+    }
+
     pub fn is_video(&self) -> bool {
         self.kind == TrackKind::Video
     }
@@ -782,7 +795,8 @@ fn parse_strl<'a>(
         }
     }
     let strh = strh.ok_or(Error::Malformed("stream has no strh header"))?;
-    if strh.len() < 56 {
+    // Older writers leave out `rcFrame`, the last eight bytes.
+    if strh.len() < 48 {
         return Err(Error::Truncated("strh header"));
     }
     let fcc_type = [strh[0], strh[1], strh[2], strh[3]];
@@ -940,18 +954,9 @@ fn parse_audio_strf<'a>(strf: &'a [u8], track: &mut Track<'a>) -> Result<()> {
         if extra.len() < 22 {
             return Err(Error::Malformed("WAVE_FORMAT_EXTENSIBLE is too short"));
         }
-        // The first two GUID bytes carry the sub-format tag; the remaining
-        // 14 bytes are the fixed KSDATAFORMAT_SUBTYPE tail shared by the
-        // standard formats (same check as oc-wav).
-        const SUBFORMAT_TAIL: [u8; 14] = [
-            0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71,
-        ];
-        if extra[8..22] != SUBFORMAT_TAIL {
-            return Err(Error::Malformed(
-                "unsupported WAVE_FORMAT_EXTENSIBLE sub-format GUID",
-            ));
-        }
-        effective_tag = u16_le(extra, 6);
+        effective_tag = sub_format(extra).ok_or(Error::Malformed(
+            "unsupported WAVE_FORMAT_EXTENSIBLE sub-format GUID",
+        ))?;
         extradata = &extra[22..];
     }
     let codec = Codec::from_audio_format(effective_tag);
@@ -974,6 +979,28 @@ fn parse_audio_strf<'a>(strf: &'a [u8], track: &mut Track<'a>) -> Result<()> {
     Ok(())
 }
 
+/// The format tag that the GUID in `WAVE_FORMAT_EXTENSIBLE` stands for, by what comes
+/// after the common fields.
+fn sub_format(extra: &[u8]) -> Option<u16> {
+    // The first two GUID bytes carry the sub-format tag; the remaining
+    // 14 bytes are the fixed KSDATAFORMAT_SUBTYPE tail shared by the
+    // standard formats (same check as oc-wav).
+    const SUBFORMAT_TAIL: [u8; 14] = [
+        0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71,
+    ];
+    // E-AC-3 has no tag, but its frames say that they are not AC-3.
+    const EAC3: [u8; 16] = [
+        0xaf, 0x87, 0xfb, 0xa7, 0x02, 0x2d, 0xfb, 0x42, 0xa4, 0xd4, 0x05, 0xcd, 0x93, 0x84, 0x3b,
+        0xdd,
+    ];
+    let guid = extra.get(6..22)?;
+    match guid {
+        _ if guid == EAC3 => Some(0x2000),
+        _ if guid[2..] == SUBFORMAT_TAIL => Some(u16_le(guid, 0)),
+        _ => None,
+    }
+}
+
 fn audio_tag_name(tag: u16) -> String {
     match tag {
         0x0001 => "PCM".to_string(),
@@ -986,6 +1013,7 @@ fn audio_tag_name(tag: u16) -> String {
         0x00FF => "AAC".to_string(),
         0x2000 => "AC3".to_string(),
         0x2001 => "DTS".to_string(),
+        0xF1AC => "FLAC".to_string(),
         other => format!("0x{other:04X}"),
     }
 }
@@ -1403,6 +1431,22 @@ mod tests {
         list(b"hdrl", &children)
     }
 
+    #[test]
+    fn a_stream_header_may_lack_its_rectangle() {
+        let file = simple_avi_video(b"MJPG", &[b"one", b"two"]);
+        let at = file.windows(4).position(|name| name == b"strh").unwrap();
+        // What is left of the rectangle becomes a chunk to skip.
+        let mut short = file.clone();
+        short[at + 4..at + 8].copy_from_slice(&48u32.to_le_bytes());
+        short[at + 56..at + 64].copy_from_slice(b"JUNK\0\0\0\0");
+        let (movie, whole) = (Movie::open(&short).unwrap(), Movie::open(&file).unwrap());
+        assert_eq!(movie.samples.len(), 2);
+        assert_eq!((movie.tracks[0].length, movie.tracks[0].sample_size), (2, 0));
+        assert_eq!(movie.samples[1].data, whole.samples[1].data);
+        short[at + 4..at + 8].copy_from_slice(&47u32.to_le_bytes());
+        assert!(Movie::open(&short).is_err());
+    }
+
     fn simple_avi_video(compression: &[u8; 4], frames: &[&[u8]]) -> Vec<u8> {
         let vstrl = strl(
             &[
@@ -1718,6 +1762,12 @@ mod tests {
         assert_eq!(track.codec, Codec::Pcm);
         assert_eq!(track.format_tag, 0xFFFE);
         assert!(track.codec_tag.starts_with("EXTENSIBLE"));
+        assert_eq!(track.inner_format_tag(), 1);
+        // MEDIASUBTYPE_DOLBY_DDPLUS.
+        let mut eac3 = extra.clone();
+        eac3[6..].copy_from_slice(&0xA7FB_87AF_2D02_42FB_A4D4_05CD_9384_3BDDu128.to_be_bytes());
+        eac3[6..14].copy_from_slice(&[0xaf, 0x87, 0xfb, 0xa7, 0x02, 0x2d, 0xfb, 0x42]);
+        assert_eq!(sub_format(&eac3), Some(0x2000));
 
         let mut bad_extra = extra.clone();
         bad_extra[8] ^= 0xff;
@@ -1902,5 +1952,79 @@ mod tests {
             Movie::open(&nested(3)).err(),
             Some(Error::Malformed("movi lists nested too deep"))
         );
+    }
+
+    /// Counts the bytes that are read.
+    struct Counted<'a>(std::io::Cursor<&'a Vec<u8>>, usize);
+
+    impl std::io::Read for Counted<'_> {
+        fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+            let read = self.0.read(out)?;
+            self.1 += read;
+            Ok(read)
+        }
+    }
+
+    impl std::io::Seek for Counted<'_> {
+        fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+            self.0.seek(to)
+        }
+    }
+
+    #[test]
+    fn finds_sound_without_the_file_in_memory() {
+        use std::io::Cursor;
+        let header = avih(2, 16, 16, 1);
+        let video = [strh(b"vids", *b"XVID", 1, 25, 1, 0, 16, 16), video_strf(16, 16, b"XVID", &[])];
+        let audio = [
+            strh(b"auds", [0; 4], 1, 32000, 9, 1, 0, 0),
+            audio_strf(0x2000, 6, 48000, 0, 1, &[]),
+            chunk(b"indx", &[0; 24]),
+        ];
+        let streams = [strl(&video.concat()), strl(&audio.concat())];
+        let movi = [
+            chunk(b"00dc", &[1; 5]),
+            chunk(b"01wb", b"abc"),
+            list(b"rec ", &chunk(b"01wb", b"defg")),
+            chunk(b"ix01", &[0; 8]),
+        ];
+        let mut file = riff(&[hdrl(&header, &streams), list(b"movi", &movi.concat())].concat());
+        let mut next = riff(&list(b"movi", &chunk(b"01wb", b"hi")));
+        next[8..12].copy_from_slice(b"AVIX");
+        file.extend(next);
+        assert!(Movie::open(&file).is_err());
+        let sound = find_sound(&mut Cursor::new(&file)).unwrap().unwrap();
+        assert_eq!((sound.format_tag, sound.sample_rate, sound.channels), (0x2000, 48000, 6));
+        let text = |sound: &Sound, file: &[u8]| {
+            let parts = sound.places.iter();
+            let bytes = parts.flat_map(|&(at, size)| file[at as usize..][..size as usize].to_vec());
+            String::from_utf8(bytes.collect()).unwrap()
+        };
+        assert_eq!((text(&sound, &file).as_str(), sound.cut), ("abcdefghi", false));
+        file.pop();
+        let sound = find_sound(&mut Cursor::new(&file)).unwrap().unwrap();
+        assert_eq!((text(&sound, &file).as_str(), sound.cut), ("abcdefgh", true));
+        // Headers have to end with the list around them, and are read once.
+        let silent = list(b"hdrl", &[chunk(b"avih", &[0; 56]), vec![0; 832]].concat());
+        let small = list(b"rec ", &[silent.clone(), vec![0; 4]].concat());
+        let mut many = riff(&list(b"movi", &small.repeat(500)));
+        let mut counted = Counted(Cursor::new(&many), 0);
+        // That of a file without sound.
+        assert!(find_sound(&mut counted).unwrap().is_none());
+        assert!(counted.1 < many.len() / 10, "{}", counted.1);
+        // The first one now reaches over those that follow.
+        let size = 12 + 12 + 12 + 4;
+        assert_eq!(many[size - 4..][..8], *b"LIST\x84\x03\0\0");
+        many[size..][..4].copy_from_slice(&100_000u32.to_le_bytes());
+        let mut counted = Counted(Cursor::new(&many), 0);
+        assert!(find_sound(&mut counted).is_err() && counted.1 < 1000);
+        // No damage to the sizes makes it panic or read for ever.
+        for at in 0..file.len() {
+            let mut damaged = file.clone();
+            damaged[at] = 0xff;
+            let _ = find_sound(&mut Cursor::new(&damaged));
+            let _ = find_sound(&mut Cursor::new(&file[..at]));
+        }
+        assert!(find_sound(&mut Cursor::new(b"RIFF")).unwrap().is_none());
     }
 }

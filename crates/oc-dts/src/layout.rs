@@ -10,13 +10,46 @@ pub fn from_single_mask(mask: u32) -> Vec<u32> {
         .collect()
 }
 
+/// The loudspeakers of each bit of Table 7-10.
+const PAIRS: [&[u32]; 16] = [
+    &[C],
+    &[L, R],
+    &[LS, RS],
+    &[LFE1],
+    &[CS],
+    &[LH, RH],
+    &[LSR, RSR],
+    &[CH],
+    &[OH],
+    &[LC, RC],
+    &[LW, RW],
+    &[LSS, RSS],
+    &[LFE2],
+    &[LHS, RHS],
+    &[CHR],
+    &[LHR, RHR],
+];
+
+/// The speakers of a Table 7-10 mask in its order.
+pub fn from_pair_mask(mask: u32) -> Vec<u32> {
+    let bits = (0..16).filter(|bit| mask >> bit & 1 != 0);
+    bits.flat_map(|bit| PAIRS[bit]).copied().collect()
+}
+
+/// The place of a speaker in the order of Table 7-10.
+pub fn pair_place(speaker: u32) -> usize {
+    let mut all = PAIRS.iter().copied().flatten();
+    all.position(|&s| s == speaker).unwrap_or(usize::MAX)
+}
+
 /// Whether two names stand for the same loudspeaker: a layout with side and
 /// rear surrounds calls the surrounds of a 5.1 layout side surrounds.
 pub fn same_place(a: u32, b: u32) -> bool {
     a == b || matches!((a, b), (LS, LSS) | (LSS, LS) | (RS, RSS) | (RSS, RS))
 }
 
-/// Core channels by `AMODE` (Table 5-4), up to five.
+/// Core channels by `AMODE` (Table 5-4). Where there are two surround channels on
+/// each side, the first is taken for the one beside the listener.
 pub fn core_speakers(arrangement: u8) -> &'static [u32] {
     match arrangement {
         0 => &[C],
@@ -26,6 +59,12 @@ pub fn core_speakers(arrangement: u8) -> &'static [u32] {
         7 => &[C, L, R, CS],
         8 => &[L, R, LS, RS],
         9 => &[C, L, R, LS, RS],
+        10 => &[LC, RC, L, R, LS, RS],
+        11 => &[C, L, R, LSR, RSR, OH],
+        12 => &[C, CS, L, R, LSR, RSR],
+        13 => &[LC, C, RC, L, R, LS, RS],
+        14 => &[LC, RC, L, R, LSS, LSR, RSS, RSR],
+        15 => &[LC, C, RC, L, R, LS, CS, RS],
         _ => &[],
     }
 }

@@ -2,20 +2,21 @@
 //!
 //! The crate implements the Vorbis I specification's decode pipeline:
 //! identification, comment and setup headers (section 4.2), codebooks
-//! with Huffman and lattice/explicit VQ lookup (section 3), floor 1
-//! curve synthesis (section 7), residues 0/1/2 (section 8), square-polar
+//! with Huffman and lattice/explicit VQ lookup (section 3), floor 0 and
+//! floor 1 curves (sections 6 and 7), residues 0/1/2 (section 8), square-polar
 //! inverse channel coupling, the inverse MDCT with Vorbis windows
 //! (sections 4.3.1/4.3.7) and overlap-add — plus the Ogg framing of
 //! RFC 3533 needed to carry the packets in a file.  It is written from
 //! the specification's pseudocode, in our own structure; the reference
 //! encoder/decoder exist only in `tests/` as black-box oracles.
 //!
-//! Floor 0 (LSP) packets with a non-zero amplitude and multiplexed Ogg
-//! streams are rejected with a named error rather than decoded wrongly.
+//! Multiplexed Ogg streams are rejected with a named error rather than
+//! decoded wrongly.
 
 pub mod bitreader;
 pub mod codebook;
 pub mod floor;
+pub mod floor0;
 pub mod floor_table;
 pub mod mdct;
 pub mod ogg;
@@ -25,7 +26,8 @@ use std::fmt;
 
 use bitreader::{ilog, BitReader};
 use codebook::Codebook;
-use floor::{decode_floor1, parse_floor0, parse_floor1, synthesize_floor1, Floor};
+use floor::{decode_floor1, parse_floor1, synthesize_floor1, Floor};
+use floor0::Floor0;
 use mdct::MdctCache;
 use residue::Residue;
 
@@ -382,7 +384,10 @@ impl Decoder {
         let mut floors = Vec::with_capacity(n_floors);
         for _ in 0..n_floors {
             match need(&mut r, 16)? {
-                0 => floors.push(Floor::Type0(parse_floor0(&mut r, codebooks.len())?)),
+                0 => {
+                    let halves = [info.blocksize_0 / 2, info.blocksize_1 / 2];
+                    floors.push(Floor::Type0(Floor0::parse(&mut r, &codebooks, halves)?));
+                }
                 1 => floors.push(Floor::Type1(parse_floor1(&mut r, codebooks.len())?)),
                 _ => return Err(Error::Malformed("floor type greater than 1")),
             }
@@ -544,20 +549,13 @@ impl Decoder {
             let submap = &mapping.submaps[mapping.mux[ch]];
             let floor = &self.floors[submap.floor];
             match floor {
-                Floor::Type0(f0) => {
-                    // Read the amplitude: zero means unused (section
-                    // 6.2.2).  A used floor 0 needs LSP synthesis,
-                    // rejected by name (see module docs).
-                    let amplitude = r.read(f0.amplitude_bits).unwrap_or(0);
-                    if amplitude == 0 {
+                Floor::Type0(f0) => match f0.decode(&mut r, &self.codebooks)? {
+                    Some(packet) => curves.push(f0.curve(&packet, mode.blockflag)),
+                    None => {
                         curves.push(vec![0.0; n_half]);
                         no_residue[ch] = true;
-                    } else {
-                        return Err(Error::Unsupported(
-                            "floor type 0 (LSP) curve synthesis",
-                        ));
                     }
-                }
+                },
                 Floor::Type1(f1) => match decode_floor1(&mut r, f1, &self.codebooks)? {
                     Some(y) => {
                         curves.push(synthesize_floor1(f1, &y, n_half));
@@ -601,19 +599,7 @@ impl Decoder {
         // 4.3.5: inverse coupling, reverse setup order.
         for &(mag, ang) in mapping.coupling.iter().rev() {
             for i in 0..n_half {
-                let m = residues[mag][i];
-                let a = residues[ang][i];
-                let (new_m, new_a) = if m > 0.0 {
-                    if a > 0.0 {
-                        (m, m - a)
-                    } else {
-                        (m + a, m)
-                    }
-                } else if a > 0.0 {
-                    (m, m + a)
-                } else {
-                    (m - a, m)
-                };
+                let (new_m, new_a) = uncouple(residues[mag][i], residues[ang][i]);
                 residues[mag][i] = new_m;
                 residues[ang][i] = new_a;
             }
@@ -657,6 +643,18 @@ impl Decoder {
         self.prev = Some(current);
         self.prev_blocksize = n;
         Ok(out)
+    }
+}
+
+/// Two channels out of a magnitude and an angle (section 4.3.5). A magnitude of zero
+/// counts as negative. FFmpeg's encoder expects the opposite, and so does its decoder
+/// in the code for ARM, but not the one in C, nor CoreAudio.
+fn uncouple(magnitude: f32, angle: f32) -> (f32, f32) {
+    match (magnitude > 0.0, angle > 0.0) {
+        (true, true) => (magnitude, magnitude - angle),
+        (true, false) => (magnitude + angle, magnitude),
+        (false, true) => (magnitude, magnitude + angle),
+        (false, false) => (magnitude - angle, magnitude),
     }
 }
 
@@ -843,6 +841,22 @@ mod tests {
             dec.decode_packet(&pkt),
             Err(Error::Unsupported(_))
         ));
+    }
+
+    #[test]
+    fn a_magnitude_of_zero_is_not_positive() {
+        let cases = [
+            ((3.0, 2.0), (3.0, 1.0)),
+            ((3.0, -2.0), (1.0, 3.0)),
+            ((3.0, 0.0), (3.0, 3.0)),
+            ((-3.0, 2.0), (-3.0, -1.0)),
+            ((-3.0, -2.0), (-1.0, -3.0)),
+            ((0.0, 2.0), (0.0, 2.0)),
+            ((0.0, -2.0), (2.0, 0.0)),
+        ];
+        for ((magnitude, angle), channels) in cases {
+            assert_eq!(uncouple(magnitude, angle), channels);
+        }
     }
 
     #[test]

@@ -74,6 +74,8 @@ fn pack14(words: impl Iterator<Item = [u8; 2]>) -> Vec<u8> {
 pub struct CoreHeader {
     /// False for a termination frame.
     pub normal: bool,
+    /// Samples that a termination frame lacks at its end.
+    pub padding: usize,
     pub crc_present: bool,
     /// Blocks of 32 samples per channel.
     pub blocks: usize,
@@ -164,6 +166,7 @@ impl CoreHeader {
         }
         Ok(CoreHeader {
             normal,
+            padding: if normal { 0 } else { deficit as usize + 1 },
             crc_present,
             blocks,
             frame_size,

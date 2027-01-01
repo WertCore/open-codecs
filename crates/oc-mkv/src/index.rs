@@ -278,15 +278,17 @@ impl IndexedMovie {
         let mut budget = MAX_PRIVATES;
         let mut pos = ebml.end;
         while let Some(segment) = reader.element(pos, length).map_err(failed)? {
-            if segment.id == ID_VOID {
+            if matches!(segment.id, ID_VOID | ID_EBML) {
                 pos = segment.end;
                 continue;
             }
             if segment.id != ID_SEGMENT {
                 break;
             }
-            tracks += index_segment(&mut reader, &segment, tracks, &mut head, &mut places, &mut budget)?;
-            pos = segment.end;
+            let (more, end) =
+                index_segment(&mut reader, &segment, tracks, &mut head, &mut places, &mut budget)?;
+            tracks += more;
+            pos = end;
         }
         let head = OwnedMovie::open(head)?;
         Ok(IndexedMovie {
@@ -356,7 +358,8 @@ impl IndexedMovie {
 }
 
 /// Appends the headers of a segment to `head` and its samples to `places`, and
-/// returns how many tracks it has. `base` is how many there were before.
+/// returns how many tracks it has and where it ends. `base` is how many there were
+/// before.
 fn index_segment(
     reader: &mut Reader,
     segment: &Span,
@@ -364,7 +367,7 @@ fn index_segment(
     head: &mut Vec<u8>,
     places: &mut Vec<Place>,
     budget: &mut Budget,
-) -> Result<usize> {
+) -> Result<(usize, u64)> {
     let mut children = Vec::new();
     let mut clusters = Vec::new();
     let mut pos = segment.start;
@@ -377,6 +380,10 @@ fn index_segment(
                 continue;
             }
         };
+        // One of unknown size ends where the next one starts (RFC 8794, 6.2).
+        if !segment.known && matches!(child.id, ID_EBML | ID_SEGMENT) {
+            break;
+        }
         pos = child.end;
         match child.id {
             ID_INFO | ID_TRACKS => {
@@ -422,7 +429,7 @@ fn index_segment(
     for cluster in clusters {
         index_cluster(reader, &cluster, base, &described, places)?;
     }
-    Ok(described.tracks.len())
+    Ok((described.tracks.len(), pos.min(segment.end)))
 }
 
 /// Where a cluster ends, and where to read on. Its size says so unless it is

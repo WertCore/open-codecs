@@ -7,6 +7,13 @@ name = "oc-aac"
 version = "0.1.0"
 
 [[package]]
+name = "oc-ac3"
+version = "0.1.0"
+dependencies = [
+ "oc-fuzz",
+]
+
+[[package]]
 name = "oc-alac"
 version = "0.1.0"
 dependencies = [
@@ -48,6 +55,7 @@ name = "oc-cli"
 version = "0.1.0"
 dependencies = [
  "oc-aac",
+ "oc-ac3",
  "oc-alac",
  "oc-avc",
  "oc-avi",
@@ -55,13 +63,17 @@ dependencies = [
  "oc-caf",
  "oc-codecs",
  "oc-dts",
+ "oc-flac",
  "oc-fuzz",
  "oc-heif",
  "oc-hevc",
  "oc-media",
+ "oc-mjpeg",
  "oc-mkv",
  "oc-mp3",
  "oc-mp4",
+ "oc-ogg",
+ "oc-opus",
  "oc-prores",
  "oc-ts",
  "oc-vorbis",
@@ -79,7 +91,9 @@ dependencies = [
  "oc-bitstream",
  "oc-hevc",
  "oc-media",
+ "oc-mjpeg",
  "oc-mp4",
+ "oc-threads",
  "oc-ts",
  "oc-vp8",
  "oc-vp9",
@@ -103,6 +117,14 @@ name = "oc-dts"
 version = "0.1.0"
 dependencies = [
  "oc-bitstream",
+]
+
+[[package]]
+name = "oc-flac"
+version = "0.1.0"
+dependencies = [
+ "oc-bitstream",
+ "oc-fuzz",
 ]
 
 [[package]]
@@ -161,6 +183,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "oc-mjpeg"
+version = "0.1.0"
+
+[[package]]
 name = "oc-mkv"
 version = "0.1.0"
 dependencies = [
@@ -180,6 +206,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "oc-ogg"
+version = "0.1.0"
+
+[[package]]
+name = "oc-opus"
+version = "0.1.0"
+
+[[package]]
 name = "oc-prores"
 version = "0.1.0"
 
@@ -194,6 +228,9 @@ version = "0.1.0"
 [[package]]
 name = "oc-vorbis"
 version = "0.1.0"
+dependencies = [
+ "oc-ogg",
+]
 
 [[package]]
 name = "oc-vp8"
