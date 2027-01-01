@@ -188,6 +188,54 @@ fn a_packet_without_an_end_is_not_held() {
 }
 
 #[test]
+fn many_streams_share_the_limit() {
+    const LIMIT: usize = 300_000;
+    let mut streams: Vec<Writer> = (0..80).map(Writer::new).collect();
+    let mut file = Vec::new();
+    for round in 0..2 {
+        // A large packet of each stream in turn, and then of all at once.
+        for stream in &mut streams {
+            file.extend(stream.page(&[255; 255], &[1; 255 * 255], -1, false));
+            file.extend(stream.page(&[255; 255], &[1; 255 * 255], -1, false));
+            file.extend(stream.page(&[1], &[1], round, false));
+        }
+        for stream in &mut streams {
+            file.extend(stream.page(&[255; 255], &[1; 255 * 255], -1, false));
+        }
+        for stream in &mut streams {
+            file.extend(stream.page(&[1], &[1], round, false));
+        }
+    }
+    let mut reader = Reader::new(&file[..]).with_largest_packet(LIMIT);
+    let (mut data, mut large) = (Vec::new(), 0);
+    while reader.next_packet(&mut data).unwrap().is_some() {
+        let partial = reader.streams.iter().map(|s| s.partial.capacity());
+        assert!(partial.sum::<usize>() + reader.spare.capacity() <= LIMIT);
+        assert!(reader.streams.len() <= MOST_STREAMS);
+        large += (data.len() == 2 * 255 * 255 + 1) as u32;
+    }
+    // Those of one stream after the other fit, if it did not lose its place.
+    assert!(large >= 80, "{large}");
+}
+
+#[test]
+fn packets_of_one_stream_use_the_same_memory() {
+    let mut stream = Writer::new(1);
+    let mut file = Vec::new();
+    for granule in 0..50 {
+        file.extend(stream.page(&[255; 255], &[1; 255 * 255], -1, false));
+        file.extend(stream.page(&[1], &[1], granule, false));
+    }
+    let mut reader = Reader::new(&file[..]);
+    let mut data = Vec::new();
+    reader.next_packet(&mut data).unwrap().unwrap();
+    let (spare, out) = (reader.spare.as_ptr(), data.as_ptr());
+    while reader.next_packet(&mut data).unwrap().is_some() {
+        assert_eq!((reader.spare.as_ptr(), data.as_ptr()), (spare, out));
+    }
+}
+
+#[test]
 fn the_position_at_the_end_of_a_long_file() {
     let (mut a, mut b) = (Writer::new(1), Writer::new(2));
     let mut file = [b.packet(b"b", 77), a.packet(b"a", 0)].concat();

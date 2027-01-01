@@ -47,6 +47,8 @@ pub struct Reader<R> {
     at_data: usize,
     page: PageFacts,
     streams: Vec<Stream>,
+    /// The memory of a packet that is complete, for the next one to take.
+    spare: Vec<u8>,
     largest_packet: usize,
     damaged: bool,
 }
@@ -73,6 +75,7 @@ impl<R: Read> Reader<R> {
             at_data: 0,
             page: PageFacts::default(),
             streams: Vec::new(),
+            spare: Vec::new(),
             largest_packet: 32 << 20,
             damaged: false,
         }
@@ -133,8 +136,13 @@ impl<R: Read> Reader<R> {
                 return None;
             }
             data.clear();
-            data.append(&mut stream.partial);
+            data.extend_from_slice(&stream.partial);
             data.extend_from_slice(bytes);
+            let mut done = std::mem::take(&mut stream.partial);
+            if done.capacity() > self.spare.capacity() {
+                done.clear();
+                self.spare = done;
+            }
             let last_of_page = self.at_segment == self.page.complete;
             return Some(Packet {
                 serial: stream.serial,
@@ -144,17 +152,52 @@ impl<R: Read> Reader<R> {
                 lost: std::mem::take(&mut stream.lost),
             });
         }
-        let held: usize = self.streams.iter().map(|stream| stream.partial.len()).sum();
-        let stream = &mut self.streams[self.page.stream];
-        if held + size <= self.largest_packet {
-            stream.partial.extend_from_slice(bytes);
+        if self.make_room(size) {
+            let bytes = &self.buffer[self.at_data - size..self.at_data];
+            self.streams[self.page.stream]
+                .partial
+                .extend_from_slice(bytes);
         } else {
+            let stream = &mut self.streams[self.page.stream];
             stream.partial = Vec::new();
             // The next page goes on with a packet that has no start.
             stream.lost = true;
             self.damaged = true;
         }
         None
+    }
+
+    /// Gets memory for `more` bytes of the packet that goes on. False if all
+    /// streams would hold more than the limit then, counting what is allocated.
+    fn make_room(&mut self, more: usize) -> bool {
+        let index = self.page.stream;
+        let partial = &mut self.streams[index].partial;
+        if partial.capacity() == 0 {
+            *partial = std::mem::take(&mut self.spare);
+        }
+        let (size, needed) = (partial.len(), partial.len() + more);
+        if needed <= partial.capacity() {
+            return true;
+        }
+        let held = |streams: &[Stream]| -> usize {
+            let others = streams.iter().enumerate().filter(|&(i, _)| i != index);
+            others.map(|(_, stream)| stream.partial.capacity()).sum()
+        };
+        let mut room = self.largest_packet.saturating_sub(held(&self.streams));
+        if needed + self.spare.capacity() > room {
+            self.spare = Vec::new();
+            for stream in &mut self.streams {
+                stream.partial.shrink_to_fit();
+            }
+            room = self.largest_packet.saturating_sub(held(&self.streams));
+        }
+        room = room.saturating_sub(self.spare.capacity());
+        if needed > room {
+            return false;
+        }
+        let grown = needed.max(2 * size).min(room);
+        self.streams[index].partial.reserve_exact(grown - size);
+        true
     }
 
     /// Goes to the next page that is as it should be. False at the end.
