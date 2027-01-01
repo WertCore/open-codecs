@@ -418,12 +418,11 @@ stereo 44.1 kHz file (0.20 s vs 0.72 s, release build). Wired into
 `A_VORBIS`, with `DiscardPadding` tail trimming; `CodecDelay` is the Vorbis
 seek pre-roll and is not trimmed) and `ocprobe` (granule lookup by logical
 stream serial). `oc-mkv` now parses BlockGroup `DiscardPadding` as a signed
-value. Floor type 0 (LSP) with a non-zero amplitude, multiplexed Ogg streams
+value. Multiplexed Ogg streams
 and chained streams with differing parameters are rejected by name.
 `tests/vorbis.ps1` runs the oracle comparison and the
-Ogg/WAVE/Matroska/ocprobe checks. Limit: the encoder side is out of scope;
-floor 0 is rejected by name (the spec notes it was unused by encoders after
-beta 4).
+Ogg/WAVE/Matroska/ocprobe checks. Files from before Vorbis 1.0, with floor 0 and
+explicit vectors, decode too. Limit: the encoder side is out of scope.
 
 **Android HEIC viewer (`android/`). Scaffold.** A framework-only
 Android app opens `.heic`/`.heif` via VIEW/SEND/SAF intents and shows
