@@ -356,6 +356,22 @@ audio aligned within 1e-4, plus `ocprobe` and named rejections for 192-byte
 M2TS, 204-byte Reed-Solomon framing, truncated packets and AC-3. Limit: 192/204-byte framing
 and scrambled streams are rejected by name.
 
+**Apple Lossless and CAF. Done.** `crates/oc-alac` decodes 16, 20, 24 and 32 bits
+and one to eight channels to exact integers, from the description of the format in
+the Audio Formats Reference of Python Audio Tools and Apple's text about the magic
+cookie. What these leave open was found out by writing streams with odd headers and
+asking CoreAudio; `tests/crafted.rs` keeps the answers. Every stream of a matrix over
+encoders, containers, depths, rates, channels, lengths and content gives the original
+PCM. `crates/oc-caf` reads CAF files, with every channel layout. `oc-mp4` knows the `alac`
+entries of iTunes and QuickTime, edit lists, compressed movie headers (`cmov`) and
+fragmented files, and `oc-mkv` unpacks `ContentEncodings`. MP4, Matroska and CAF files that were cut off or damaged play as far as
+they are there; `ocaudio` puts silence where a packet is damaged, says so and ends with
+exit code 3. It reads these files packet by packet. `ocaudio` writes a WAVE file of the stream's depth and
+`ocprobe` lists the format; `tests/alac.ps1` is the oracle test. On one thread of an M2
+it takes 57 to 76 % of the time of CoreAudio and 37 to 43 % of FFmpeg's
+(`docs/details.md`). Open: speed on a real x86_64 CPU, the player, and `ocaudio` reading MP3,
+Ogg, AVI and MPEG-TS packet by packet.
+
 **AVI demuxing. Done.** `crates/oc-avi` is a dependency-free RIFF/AVI
 demuxer: `hdrl` (`avih`, `strl`/`strh`/`strf`, optional `strn`, OpenDML
 `dmlh`), `movi` chunks including `LIST 'rec '` groups and odd-byte padding,
@@ -410,6 +426,9 @@ not happened yet, so treat the app as unproven on-device.
 AV1 decodes correctly (`crates/oc-av1`, above, merged and wired into the
 registry) but is still slower than dav1d on one thread. Most of its time goes
 to reading coefficients at high bitrates and to motion compensation at low ones.
+VP8 (`crates/oc-vp8`) is faster than FFmpeg on an Apple M2 with one thread and
+with eight, and decodes all 61 public test vectors (`docs/details.md`). Still
+open: a comparison of its speed on an x86_64 processor.
 VP9 is done (`crates/oc-vp9`, merged and wired into the registry):
 full intra/inter decoding bit-exact vs FFmpeg/libvpx across the corpus
 (keyframes, GOPs, tiles, 4:2:2/4:4:4/4:4:0, 10/12-bit, lossless, odd

@@ -1,20 +1,29 @@
-//! ocaudio: decode an AAC (ADTS, MP4, Matroska, AVI or MPEG-TS), MP3 (raw,
-//! Matroska, AVI or MPEG-TS), Vorbis (Ogg or Matroska), PCM AVI or WAVE
-//! file to WAVE or float PCM.
+//! ocaudio: decode an AAC (ADTS, MP4, Matroska, AVI or MPEG-TS), MP3 (raw, MP4,
+//! Matroska, AVI or MPEG-TS), Vorbis (Ogg or Matroska), Apple Lossless (MP4,
+//! QuickTime, Matroska or CAF), PCM AVI or CAF, or WAVE file to WAVE or float PCM.
 //!
-//! The output is a canonical 16-bit PCM RIFF/WAVE file by default.  With
-//! `--raw` the interleaved `f32` samples are written little-endian instead,
-//! which is what the regression suite compares against FFmpeg.
+//! The output is a canonical 16-bit PCM RIFF/WAVE file by default, except that
+//! Apple Lossless and integers in CAF files keep their bit depth and every sample
+//! its exact value.  With `--raw` the interleaved `f32` samples are written
+//! little-endian instead, which is what the regression suite compares against
+//! FFmpeg.
+//!
+//! A damaged packet becomes silence of its length, and of a file that was cut off
+//! the whole packets are decoded.  Both are reported, and then the exit code is 3.
 
 use std::env;
 use std::fs;
+use std::path::Path;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use oc_aac::{AdtsReader, Decoder};
+use oc_cli::output::check_paths;
+use oc_cli::sound::Played;
 use oc_wav::{Format, Wav};
 
 fn usage() -> ExitCode {
-    eprintln!("usage: ocaudio <input.aac|input.mp4|input.m4a|input.mkv|input.avi|input.ts|input.ogg|input.wav> <output.wav|output.f32> [--raw]");
+    eprintln!("usage: ocaudio <input.aac|input.mp4|input.m4a|input.caf|input.mkv|input.avi|input.ts|input.ogg|input.wav> <output.wav|output.f32> [--raw]");
     ExitCode::from(2)
 }
 
@@ -31,6 +40,16 @@ fn main() -> ExitCode {
         }
     }
 
+    match convert(&args[0], &args[1], raw) {
+        Ok(Some(played)) if played.is_whole() => return ExitCode::SUCCESS,
+        Ok(Some(_)) => return ExitCode::from(3),
+        Ok(None) => {}
+        Err(error) => {
+            eprintln!("{}: {error}", args[0]);
+            return ExitCode::FAILURE;
+        }
+    }
+    // The others need the whole file.
     let data = match fs::read(&args[0]) {
         Ok(data) => data,
         Err(error) => {
@@ -45,6 +64,10 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    if wav.samples.is_empty() {
+        eprintln!("{}: no sound could be decoded", args[0]);
+        return ExitCode::FAILURE;
+    }
     eprintln!(
         "{}: {} Hz, {} channel(s), {} frames, {:?}",
         args[0],
@@ -67,17 +90,62 @@ fn main() -> ExitCode {
         eprintln!("{}: {error}", args[1]);
         return ExitCode::FAILURE;
     }
+    if FRAMES_LEFT_OUT.load(Ordering::Relaxed) || is_incomplete(&args[0], &data) {
+        eprintln!("{}: {LEFT_OUT}", args[0]);
+        return ExitCode::from(3);
+    }
     ExitCode::SUCCESS
 }
 
+const LEFT_OUT: &str = "a part of the file is damaged or missing and was left out";
+
+/// Whether the container of MP3 is not all there.
+fn is_incomplete(path: &str, data: &[u8]) -> bool {
+    if oc_mkv::is_mkv(data) {
+        let movie = fs::File::open(path).ok().map(oc_mkv::IndexedMovie::open_file);
+        return matches!(movie, Some(Ok(movie)) if movie.is_damaged());
+    }
+    let movie = oc_mp4::parse(data).ok();
+    let track = movie.as_ref().and_then(|movie| movie.audio_track());
+    track.is_some_and(|track| track.missing > 0)
+}
+
+/// Converts a file of the formats that are decoded packet by packet. `None` is
+/// for all others.
+fn convert(input: &str, output: &str, raw: bool) -> Result<Option<Played>, String> {
+    check_paths(input, output)?;
+    let file = fs::File::open(input).map_err(|error| error.to_string())?;
+    let Some(mut track) = oc_cli::sound::open(Box::new(file))? else {
+        return Ok(None);
+    };
+    let played = track.write(Path::new(output), raw)?;
+    eprintln!(
+        "{input}: {} in {}, {} Hz, {} channel(s), {} frames",
+        track.codec.name(),
+        track.container,
+        track.sample_rate,
+        track.channels,
+        played.frames
+    );
+    if let Some(error) = &played.first_error {
+        match played.damaged {
+            0 => eprintln!("{input}: decoding ended at {error}"),
+            n => eprintln!("{input}: {n} damaged packet(s) became silence, the first is {error}"),
+        }
+    }
+    if played.missing > 0 {
+        let count = played.missing;
+        eprintln!("{input}: the file was cut off, {count} packet(s) are missing at the end");
+    }
+    if played.left_out {
+        eprintln!("{input}: {LEFT_OUT}");
+    }
+    Ok(Some(played))
+}
+
 fn decode(data: &[u8]) -> Result<Wav, String> {
-    if data.len() >= 12 && &data[0..4] == b"RIFF" {
-        if &data[8..12] == b"WAVE" {
-            return Wav::parse(data).map_err(|error| error.to_string());
-        }
-        if oc_avi::is_avi(data) {
-            return decode_avi(data);
-        }
+    if oc_avi::is_avi(data) {
+        return decode_avi(data);
     }
     if oc_mkv::is_mkv(data) {
         return decode_mkv(data);
@@ -93,7 +161,40 @@ fn decode(data: &[u8]) -> Result<Wav, String> {
     if oc_vorbis::ogg::is_ogg(data) {
         return decode_ogg(data);
     }
+    if oc_mp3::next_frame(data, oc_mp3::skip_id3v2(data)).is_some() {
+        return Ok(from_mpeg(decode_mpeg(data)?));
+    }
     decode_adts(data)
+}
+
+/// Set if frames of MPEG audio were left out.
+static FRAMES_LEFT_OUT: AtomicBool = AtomicBool::new(false);
+
+/// Decodes MPEG audio, and looks whether there is as much of it as there should
+/// be: the decoder passes over what it cannot read.
+fn decode_mpeg(data: &[u8]) -> Result<oc_mp3::Pcm, String> {
+    let pcm = oc_mp3::decode(data).map_err(|error| error.to_string())?;
+    let frames = oc_mp3::frames(data);
+    let sound = frames.iter().skip_while(|frame| oc_mp3::is_metadata_frame(frame));
+    let samples: usize = sound.map(|frame| frame.header.samples_per_frame).sum();
+    let bytes: usize = frames.iter().map(|frame| frame.header.frame_len).sum();
+    if pcm.frames() == 0 || bytes < data.len() / 20 {
+        return Err("no MPEG audio could be decoded".into());
+    }
+    if pcm.frames() < samples || bytes < data.len() / 2 {
+        FRAMES_LEFT_OUT.store(true, Ordering::Relaxed);
+    }
+    Ok(pcm)
+}
+
+/// The part of MPEG audio that is to be played.
+fn from_mpeg(pcm: oc_mp3::Pcm) -> Wav {
+    Wav {
+        channels: pcm.channels as u16,
+        sample_rate: pcm.sample_rate,
+        format: Format::F32,
+        samples: pcm.trimmed().to_vec(),
+    }
 }
 
 /// Decode an MPEG audio track (.mp3 / mp3  sample entry) of an MP4 file.
@@ -107,7 +208,7 @@ fn decode_mp4_mpeg_audio(data: &[u8], track: &oc_mp4::Track) -> Result<Wav, Stri
             .ok_or_else(|| format!("sample at {offset} runs past the end of the file"))?;
         joined.extend_from_slice(&data[start..end]);
     }
-    let pcm = oc_mp3::decode(&joined).map_err(|error| error.to_string())?;
+    let pcm = decode_mpeg(&joined)?;
     eprintln!(
         "decoded {} MPEG audio sample(s) from track {}",
         pcm.frames(),
@@ -120,11 +221,9 @@ fn decode_mp4_mpeg_audio(data: &[u8], track: &oc_mp4::Track) -> Result<Wav, Stri
         samples: pcm.samples,
     })
 }
-/// Decode the AAC audio track of an MP4/M4A file.
-///
-/// The demuxer gives us sample offsets and sizes; the codec configuration
-/// comes from the `esds` descriptor rather than from an ADTS header, so the
-/// decoder is built once up front and every sample is fed to it directly.
+
+/// Decode the MPEG audio track of an MP4/M4A file.  AAC and Apple Lossless are
+/// decoded packet by packet instead.
 fn decode_mp4(data: &[u8]) -> Result<Wav, String> {
     let movie = oc_mp4::parse(data).map_err(|error| error.to_string())?;
     let track = movie
@@ -134,56 +233,11 @@ fn decode_mp4(data: &[u8]) -> Result<Wav, String> {
         .sample_entry
         .as_ref()
         .ok_or_else(|| "audio track has no sample entry".to_string())?;
+    // MPEG audio has entries of its own, or one for AAC that says so inside.
     if !entry.is_mpeg_audio() {
         return Err(format!("unsupported audio sample entry {}", entry.codec_name()));
     }
-    // An .mp3 / mp3  sample entry carries MPEG audio frames, not an AAC
-    // AudioSpecificConfig: route those to oc-mp3 instead of parsing esds as
-    // AAC.
-    if entry.fourcc == *b".mp3" || entry.fourcc == *b"mp3 " {
-        return decode_mp4_mpeg_audio(data, track);
-    }
-    let asc = entry
-        .audio_specific_config()
-        .ok_or_else(|| "audio sample entry has no AudioSpecificConfig".to_string())?;
-    let config = oc_aac::parse_audio_specific_config(asc).map_err(|e| e.to_string())?;
-    let mut decoder = Decoder::new(config).map_err(|error| error.to_string())?;
-
-    let mut samples: Vec<f32> = Vec::new();
-    let mut frames = 0usize;
-    for (offset, size) in track.sample_table() {
-        let start = offset as usize;
-        let end = start
-            .checked_add(size as usize)
-            .filter(|&end| end <= data.len())
-            .ok_or_else(|| format!("sample at {offset} runs past the end of the file"))?;
-        decoder
-            .decode_frame(&data[start..end], &mut samples)
-            .map_err(|error| format!("sample {frames}: {error}"))?;
-        frames += 1;
-    }
-    eprintln!(
-        "decoded {frames} MP4 sample(s) from {} track {}",
-        entry.codec_name(),
-        track.id
-    );
-
-    // An AAC encoder's priming samples sit in the first frames and are
-    // announced by a composition offset, so playback starts at that
-    // timestamp.  Dropping the same span here is what makes our output the
-    // same length as a player's; without it the file has a silent lead-in.
-    let start = track.first_pts() as usize * config.channels;
-    let presented = track.presented_duration() as usize * config.channels;
-    let start = start.min(samples.len());
-    let end = (start + presented).min(samples.len());
-    let trimmed = samples[start..end].to_vec();
-
-    Ok(Wav {
-        channels: config.channels as u16,
-        sample_rate: config.sample_rate,
-        format: Format::F32,
-        samples: trimmed,
-    })
+    decode_mp4_mpeg_audio(data, track)
 }
 
 fn decode_adts(data: &[u8]) -> Result<Wav, String> {
@@ -233,8 +287,7 @@ fn decode_ogg(data: &[u8]) -> Result<Wav, String> {
     })
 }
 
-/// Decode the audio track of a Matroska file (AAC from its
-/// AudioSpecificConfig CodecPrivate, or MP3 frames concatenated).
+/// Decode the MP3 track of a Matroska file.
 fn decode_mkv(data: &[u8]) -> Result<Wav, String> {
     let movie = oc_mkv::Movie::open(data).map_err(|error| error.to_string())?;
     let track = movie
@@ -244,116 +297,33 @@ fn decode_mkv(data: &[u8]) -> Result<Wav, String> {
         .track_index(track.number)
         .ok_or_else(|| "audio track not in track list".to_string())?;
     match track.codec_id.as_str() {
-        "A_AAC" => {
-            let config = oc_aac::parse_audio_specific_config(track.codec_private)
-                .map_err(|error| error.to_string())?;
-            let mut decoder = Decoder::new(config).map_err(|error| error.to_string())?;
-            let mut samples: Vec<f32> = Vec::new();
-            let mut frames = 0usize;
-            for sample in movie.samples.iter().filter(|s| s.track == tix && !s.discardable) {
-                decoder
-                    .decode_frame(sample.data, &mut samples)
-                    .map_err(|error| format!("sample {frames}: {error}"))?;
-                frames += 1;
-            }
-            eprintln!("decoded {frames} Matroska AAC sample(s)");
-            // Matroska carries the encoder delay as CodecDelay (no
-            // composition offset like MP4): drop that many samples
-            // per channel from the front, as players do.
-            let delay = (track.codec_delay_ns as f64 * config.sample_rate as f64 / 1e9)
-                .round() as usize
-                * config.channels as usize;
-            let n = samples.len();
-            let samples = samples.into_iter().skip(delay.min(n)).collect();
-            Ok(Wav {
-                channels: config.channels as u16,
-                sample_rate: config.sample_rate,
-                format: Format::F32,
-                samples,
-            })
-        }
         "A_MPEG/L3" => {
             let mut joined: Vec<u8> = Vec::new();
+            let mut frames = movie.frame_decoder(tix).map_err(|error| error.to_string())?;
+            let mut padding = 0;
             for sample in movie.samples.iter().filter(|s| s.track == tix && !s.discardable) {
-                joined.extend_from_slice(sample.data);
+                let frame = frames.decode(sample.stored);
+                padding += sample.discard_padding_ns.max(0) as u128;
+                joined.extend_from_slice(&frame.map_err(|error| error.to_string())?);
             }
-            let pcm = oc_mp3::decode(&joined).map_err(|error| error.to_string())?;
+            let pcm = decode_mpeg(&joined)?;
             // Present the gapless-trimmed span, as ocmp3decode does by
             // default.  When the stream carries no Xing gapless info,
-            // fall back to the Matroska CodecDelay.
-            let mut samples = pcm.trimmed().to_vec();
-            if samples.len() == pcm.samples.len() && track.codec_delay_ns > 0 {
-                let delay = (track.codec_delay_ns as f64 * pcm.sample_rate as f64 / 1e9)
-                    .round() as usize
-                    * pcm.channels;
-                let n = samples.len();
-                samples = samples.into_iter().skip(delay.min(n)).collect();
+            // fall back to CodecDelay and DiscardPadding of Matroska.
+            let mut samples = pcm.trimmed();
+            if samples.len() == pcm.samples.len() {
+                let count = |ns: u128| {
+                    let frames = (ns * pcm.sample_rate as u128 + 500_000_000) / 1_000_000_000;
+                    usize::try_from(frames).unwrap_or(usize::MAX).saturating_mul(pcm.channels)
+                };
+                samples = &samples[count(track.codec_delay_ns.into()).min(samples.len())..];
+                samples = &samples[..samples.len().saturating_sub(count(padding))];
             }
             Ok(Wav {
                 channels: pcm.channels as u16,
                 sample_rate: pcm.sample_rate,
                 format: Format::F32,
-                samples,
-            })
-        }
-        "A_VORBIS" => {
-            // CodecPrivate is the count and the Xiph-laced lengths of the
-            // header packets: the identification, comment and setup
-            // packets, then one packet per frame.
-            let headers =
-                oc_vorbis::parse_packed_headers(track.codec_private).map_err(|e| e.to_string())?;
-            if headers.len() != 3 {
-                return Err(format!(
-                    "Matroska A_VORBIS CodecPrivate carries {} header(s), expected 3",
-                    headers.len()
-                ));
-            }
-            let mut decoder = oc_vorbis::Decoder::from_headers(headers[0], headers[1], headers[2])
-                .map_err(|e| e.to_string())?;
-            let mut samples: Vec<f32> = Vec::new();
-            let mut frames = 0usize;
-            // Matroska carries the end-of-stream padding as BlockGroup
-            // DiscardPadding (positive = drop from the tail, negative =
-            // drop from the front).  Vorbis has no encoder priming delay,
-            // so CodecDelay is only the seek pre-roll and is not trimmed.
-            let mut discard_ns: i64 = 0;
-            for sample in movie.samples.iter().filter(|s| s.track == tix && !s.discardable) {
-                let produced = decoder
-                    .decode_packet(sample.data)
-                    .map_err(|error| format!("sample {frames}: {error}"))?;
-                samples.extend_from_slice(&produced);
-                if sample.discard_padding_ns != 0 {
-                    discard_ns = discard_ns.saturating_add(sample.discard_padding_ns);
-                }
-                frames += 1;
-            }
-            let info = decoder
-                .info()
-                .ok_or_else(|| "Vorbis headers missing identification".to_string())?;
-            eprintln!("decoded {frames} Matroska Vorbis sample(s)");
-            let pcm = oc_vorbis::Pcm {
-                sample_rate: info.sample_rate,
-                channels: info.channels,
-                samples,
-                vendor: decoder.vendor().to_string(),
-                comments: decoder.comments().to_vec(),
-            };
-            let mut samples = pcm.wave_ordered_samples();
-            let pad = (discard_ns as f64 * pcm.sample_rate as f64 / 1e9).round() as i64
-                * pcm.channels as i64;
-            if pad > 0 {
-                let keep = samples.len().saturating_sub(pad as usize);
-                samples.truncate(keep);
-            } else if pad < 0 {
-                let skip = (-pad) as usize;
-                let n = samples.len();
-                samples = samples.into_iter().skip(skip.min(n)).collect();
-            }
-            Ok(Wav {
-                channels: pcm.channels as u16,
-                sample_rate: pcm.sample_rate,
-                format: Format::F32,
-                samples,
+                samples: samples.to_vec(),
             })
         }
         other => Err(format!("unsupported Matroska audio codec {other}")),
@@ -398,7 +368,7 @@ fn decode_avi(data: &[u8]) -> Result<Wav, String> {
             for sample in movie.samples.iter().filter(|s| s.track == tix) {
                 joined.extend_from_slice(sample.data);
             }
-            let pcm = oc_mp3::decode(&joined).map_err(|error| error.to_string())?;
+            let pcm = decode_mpeg(&joined)?;
             eprintln!("decoded {} MPEG audio frame(s) from AVI", pcm.frames());
             Ok(Wav {
                 channels: pcm.channels as u16,
@@ -477,7 +447,7 @@ fn decode_ts(data: &[u8]) -> Result<Wav, String> {
             for sample in movie.track_samples(tix) {
                 joined.extend_from_slice(&sample.data);
             }
-            let pcm = oc_mp3::decode(&joined).map_err(|error| error.to_string())?;
+            let pcm = decode_mpeg(&joined)?;
             eprintln!("decoded {} MPEG audio frame(s) from MPEG-TS", pcm.frames());
             Ok(Wav {
                 channels: pcm.channels as u16,

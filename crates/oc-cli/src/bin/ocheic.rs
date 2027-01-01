@@ -9,6 +9,7 @@ use std::fs;
 use std::path::Path;
 use std::process::ExitCode;
 
+use oc_cli::output::check_paths;
 use oc_heif::Image;
 
 fn usage() -> ExitCode {
@@ -60,12 +61,20 @@ fn main() -> ExitCode {
             let out = numbered_path(&args[1], i + 1);
             eprintln!("{}: {}x{} frame {}/{}", args[0], image.width, image.height, i + 1, total);
             let bytes = encode(image, &out);
+            if let Err(error) = check_paths(&args[0], &out) {
+                eprintln!("{}: {error}", args[0]);
+                return ExitCode::FAILURE;
+            }
             if let Err(error) = fs::write(&out, &bytes) {
                 eprintln!("{}: {error}", out);
                 return ExitCode::FAILURE;
             }
         }
         return ExitCode::SUCCESS;
+    }
+    if let Err(error) = check_paths(&args[0], &args[1]) {
+        eprintln!("{}: {error}", args[0]);
+        return ExitCode::FAILURE;
     }
     let image = match oc_heif::decode_file(Path::new(&args[0])) {
         Ok(image) => image,

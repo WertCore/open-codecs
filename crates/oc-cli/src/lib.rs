@@ -3,3 +3,4 @@
 pub mod avi;
 pub mod output;
 pub mod picture_hash;
+pub mod sound;
