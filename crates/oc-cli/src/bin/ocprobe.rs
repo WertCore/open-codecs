@@ -294,13 +294,15 @@ fn probe_jpeg(data: &[u8], path: &str) -> std::io::Result<()> {
         field("table-only segments", &tables_only.to_string());
     }
         if let Some(info) = first {
-            field(
-                "process",
-                match info.process {
-                    oc_mjpeg::Process::Baseline => "baseline sequential DCT, Huffman coded (SOF0)",
-                    oc_mjpeg::Process::ExtendedSequential => "extended sequential DCT, Huffman coded (SOF1)",
-                },
-            );
+            let process = match info.process {
+                oc_mjpeg::Process::Baseline => "baseline sequential DCT",
+                oc_mjpeg::Process::ExtendedSequential => "extended sequential DCT",
+                oc_mjpeg::Process::Progressive => "progressive DCT",
+                oc_mjpeg::Process::Lossless => "lossless",
+            };
+            let coding = if info.arithmetic { "arithmetic" } else { "Huffman" };
+            field("process", &format!("{process}, {coding} coded ({})", info.process.marker(info.arithmetic)));
+            field("colours", &format!("{:?}", info.colour));
             field("resolution", &format!("{}x{}", info.width, info.height));
             field("precision", &format!("{} bits", info.precision));
             let sampling: Vec<String> = info.sampling.iter().map(|(h, v)| format!("{h}x{v}")).collect();

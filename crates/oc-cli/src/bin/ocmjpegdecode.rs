@@ -6,9 +6,11 @@
 //! file with a `V_MJPEG` video track, or an MP4 or QuickTime file with a
 //! `jpeg` or `mjpa` video track or an `mp4v` track whose object type is
 //! MPEG-JPEG, and writes the shown frames as raw planar YUV: one byte per
-//! sample at 8 bits, each component as the frame sampled it (4:2:0 frames
-//! come out as 4:2:0, and so on; a greyscale frame as luma only). Frame
-//! order is the order of the stream. Frames are written as they come.
+//! sample at 8 bits and two at more, the low one first, each component as the
+//! frame sampled it (4:2:0 frames come out as 4:2:0, and so on; a greyscale
+//! frame as luma only). Samplings without a name come out as 4:4:4, and so do
+//! RGB, CMYK and YCCK frames, converted to YCbCr. Frame order is the order of
+//! the stream. Frames are written as they come.
 //! AVI and QuickTime files with another tag are read if their samples are
 //! JPEG images, as many a capture card had a tag of its own.
 //!

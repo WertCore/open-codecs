@@ -181,6 +181,24 @@ fn quantization_steps_can_have_sixteen_bits() {
     assert_eq!(planar(&decode(&data).unwrap()), planar(&expected));
 }
 
+#[test]
+fn progressive_scans_come_in_their_order() {
+    let data = fixture("progressive");
+    let scans: Vec<usize> = (0..data.len() - 1).filter(|&at| data[at..at + 2] == [0xFF, 0xDA]).collect();
+    // The first scan has the DC coefficients of every component.
+    let without_dc = [&data[..scans[0]], &data[scans[1]..]].concat();
+    let error = Error::Malformed("progressive scan of AC coefficients before the DC ones");
+    assert_eq!(decode(&without_dc), Err(error));
+    // The same scan again, and a bit that leaves one out.
+    let again = [&data[..scans[1]], &data[scans[0]..]].concat();
+    assert_eq!(decode(&again), Err(Error::Malformed("progressive scan out of order")));
+    let bits = |at: usize| at + 2 + usize::from(data[at + 3]) - 1;
+    let refinement = scans.iter().copied().find(|&at| data[bits(at)] >> 4 != 0).unwrap();
+    let mut wrong = data.clone();
+    wrong[bits(refinement)] = 0x31;
+    assert_eq!(decode(&wrong), Err(Error::Malformed("progressive scan out of order")));
+}
+
 /// What was lost of one scan does not take the others with it.
 #[test]
 fn damage_to_a_progressive_frame_leaves_what_the_other_scans_have() {
