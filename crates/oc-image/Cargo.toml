@@ -1,0 +1,15 @@
+[package]
+name = "oc-image"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Dependency-free still-image codecs (PNG/JPEG/GIF/WebP/BMP) and PNG/JPEG encoders"
+
+[lib]
+name = "oc_image"
+path = "src/lib.rs"
+
+[dependencies]
+oc-media = { path = "../oc-media" }
+oc-vp8 = { path = "../oc-vp8" }

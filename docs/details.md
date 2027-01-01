@@ -50,7 +50,8 @@ These rules are non-negotiable for all current and future codecs.
 | Codec registry (`oc-media`, `oc-codecs`) | Working: platform-neutral `Codec`/`Decoder` traits and the list of shipped codecs; integrations and installers iterate it |
 | Media Foundation transform (`oc_mft.dll`) | Working: codec-agnostic `IMFTransform`, registered machine-wide by an elevated `install.ps1 -MediaFoundation`; verified bit exact through the transform and the MF source reader |
 | DirectShow filter (`oc_dshow.dll`) | Working: codec-agnostic, one class id per registry entry, bit exact on the 63 clip suite; per-user registration, no admin |
-| HEVC encoder | In progress: `oc-hevc-enc` (`ochevcenc`) — parameter sets, CABAC, MPM mode decision and coded residuals with TU splitting (32→16→8); **inter prediction** (`SequenceEncoder` I-B-B-P GOP: fractional-pel ME with QPEL/EPEL interpolation, merge/skip, AMVP/MVD with POC-scaled B-slice candidates, bi-predictive B slices, per-CU SAD mode decision) with Annex B or MP4 output (single-track `hvc1` muxer in `oc-mp4` with signed ctts for reordering); streams decode bit-identically in FFmpeg, libde265 and our decoder (47 dB PSNR at QP20 all-intra; `tests/enc.ps1` 15/15 incl. the 7-frame GOP, 20-frame POC wrap, QP0/QP51, a weighted fade sequence, and a libx265 weightp/weightb stream (flagged luma+chroma weights) decoded differing-0). **Weighted prediction** (per-slice luma gain/offset LSQ fit, denom 0..=7, P single-list and B symmetric both-lists tables, chroma defaults; identity fallback) is implemented; CU partitioning beyond 2Nx2N is next |
+| HEVC encoder | In progress: `oc-hevc-enc` (`ochevcenc`) — parameter sets, CABAC, MPM mode decision and coded residuals with TU splitting (32→16→8); **inter prediction** (`SequenceEncoder` I-B-B-P GOP: fractional-pel ME with QPEL/EPEL interpolation, merge/skip, AMVP/MVD with POC-scaled B-slice candidates, bi-predictive B slices, per-CU SAD mode decision) with Annex B or MP4 output (single-track `hvc1` muxer in `oc-mp4` with signed ctts for reordering); streams decode bit-identically in FFmpeg, libde265 and our decoder (47 dB PSNR at QP20 all-intra; `tests/enc.ps1` 15/15 incl. the 7-frame GOP, 20-frame POC wrap, QP0/QP51, a weighted fade sequence, and a libx265 weightp/weightb stream (flagged luma+chroma weights) decoded differing-0). **Weighted prediction** (per-slice luma gain/offset LSQ fit, denom 0..=7, P single-list and B symmetric both-lists tables, chroma defaults; identity fallback) is implemented; CU partitioning beyond 2Nx2N is next. `VideoEncoder` codes whole videos of any even size quickly, with 8 or 10 bits: rows of blocks on several threads (WPP), blocks of 16 and 32 with vectors of quarter samples, deblocking, and vector kernels for NEON and AVX2. A 4K picture takes about 120 ms of CPU time on an Apple M2, 18 to 22 ms on eight threads; files are about a quarter larger than those of x265 `ultrafast` at the same PSNR. `SpliceEncoder` codes pictures for a place in a stream that another encoder made, with its sequence parameter set and without loss (`cu_transquant_bypass_flag`), so that later pictures can still refer to them |
+| AAC-LC encoder (`oc-aac-enc`) | Working: window switching, masking thresholds, M/S by band, average bit rate; mono to 7.1 at all 13 sample rates. 62,400 packets of random spectra decode alike in FFmpeg, CoreAudio (not 7350 Hz, which it does not open) and `oc-aac`, with differences below -130 dB of the loudest sample. No TNS, PNS, intensity stereo, SBR or constant bit rate |
 | DTS decoder (`oc-dts`) | Core, DTS-ES, XXCH, 96/24 and DTS-HD High Resolution to `f32`, within 4 steps of 24 bits of the reference output on the public samples. DTS-HD Master Audio to integers: 0 differing samples on all public streams, at 48, 96 and 192 kHz. DTS:X decodes as its channel bed. DTS Express is rejected by name. From raw streams, `.dtshd`, WAVE, Matroska, MP4, MPEG-TS and M2TS. Some constants are measured because the standard does not print them; see [DTS and DTS-HD](dts.md) |
 | AAC-LC decoder (`oc-aac`) | Working: AAC-LC, ADTS and `AudioSpecificConfig`, 1024/128-sample frames, PNS/TNS/M-S/intensity stereo, short windows, 5.1/7.1 channel ordering; matches FFmpeg to f32 rounding |
 | Vorbis I decoder (`oc-vorbis`) | Working: dependency-free Vorbis I from the specification: Ogg framing (RFC 3533) with page CRC-32 and `continued`-flag validation, packet reassembly across pages and chained streams, identification/comment/setup headers, Huffman codebooks (including VQ lattice), floor 1 curve synthesis, residue formats 0/1/2 (interleaved and partitioned), channel coupling and inverse coupling, FFT-factored inverse MDCT with Vorbis windows and mixed-block overlap-add (faster than FFmpeg's decoder on a 30 s stereo file: 0.20 s vs 0.72 s), granule-position tail trimming, and Matroska `A_VORBIS` packed headers (`parse_packed_headers`). Bit-exact to f32 rounding vs FFmpeg's libvorbis oracle (correlation 1.000000, max diff ≤ 3.6e-7) on mono, stereo and 3.0/quad/5.0/5.1/6.1/7.1, 8-48 kHz, quality 0-9, silence, clicks, sweeps and noise (`tests/vorbis.ps1`, plus `ocvorbisdecode`, `ocaudio` and `ocprobe`). Floor type 0 (LSP) with a non-zero amplitude, multiplexed Ogg streams and chained streams with different parameters are rejected by name. Channel order is converted from Vorbis stream order to WAVE order (§4.3.9) on output |
@@ -59,7 +60,7 @@ These rules are non-negotiable for all current and future codecs.
 | CAF reader (`oc-caf`) | Working: `desc`, `kuki`, `chan` (every layout tag of Core Audio, bitmaps and descriptions), `pakt` (with priming and remainder frames) and `data`, also of unknown size or cut off; other chunks are skipped. `ocaudio` decodes Apple Lossless and PCM from it |
 | WAVE reader/writer (`oc-wav`) | Working: PCM 8/16/24/32-bit, IEEE float 32/64-bit, `WAVE_FORMAT_EXTENSIBLE`; canonical 16-bit writer, and integer PCM of 1 to 32 bits without a detour through floats |
 | HEIF/HEIC still images and sequences (`oc-heif`) | Working: `hvc1`/`hev1`, `av01` (AVIF) and `unci` (uncompressed, incl. `uncC` block packing and Brotli/zlib/deflate generic compression) items, `grid`, `iden` derived images, auxiliary alpha images, compact `mini` (Annex O, incl. HDR metadata and gain-map signalling), `msf1` image sequences, ICC matrix/TRC colour management, `clap`/`irot`/`imir`; RGB/RGBA output to PNG/PPM/raw, built on `oc-hevc`/`oc-av1`; no external codec libraries |
-| Android HEIC viewer (`android/`) | Scaffold: framework-Activity app (`org.opencodecs.heicviewer`) that opens `.heic`/`.heif` via VIEW/SEND/SAF and displays `oc-heif` pixels from a hand-rolled zero-dependency JNI bridge (`oc-heic-jni`, workspace-excluded); Rust core host-tested and Android-target type-checked, APK build requires the Android SDK/NDK (see `android/README.md`) and is not yet done |
+| OC Photos gallery (`android/`, `org.opencodecs.ocphotos`) | iPhone-Photos-style framework app: MediaStore library (date-grouped grid, Years/Months/All, pinch density, selection mode), Library/Collections tabs and search, swipe pager viewer with info sheet (EXIF), editor, favorites/delete/share/save/wallpaper, video playback. Everything is decoded in this repository, through a hand-rolled JNI bridge without external crates (`oc-heic-jni`, workspace-excluded): HEIC/HEIF/AVIF by `oc-heif`, JPEG/PNG/WebP/GIF/BMP by `oc-image`, video and audio by `oc-player`. What was and was not checked on a device is in `android/README.md` |
 | AV1 decoder (`oc-av1`) | Working: profiles 0–2, 4:2:0/4:2:2/4:4:4/mono, 8/10/12-bit, intra and inter (compound, wedge, interintra, intra block copy, global/warped motion, OBMC), tiles, loop filter/CDEF/loop restoration/film grain, superres, scaled references and segmentation; frame headers with separate tile groups; for scalable streams, the highest spatial layer of operating point 0. Bit exact vs FFmpeg (dav1d) on 54/54 libaom test vectors, which also match libaom's own checksums, and on 124 clips from libaom and SVT-AV1 covering the above (`tests/av1_conformance.ps1` for the vectors, `crates/oc-av1/tests/decode.rs` for committed clips). No panic in 148,000 mutated streams with overflow checks on, each with the same pictures and errors at one thread and at three. Not supported: large scale tile decoding, choosing another operating point, and frames over 2^26 samples. Slower than dav1d on one thread, level with it or faster on some clips with eight; see [Speed of the AV1 decoder](#speed-of-the-av1-decoder). Wired into the codec registry (`occodecs`, DirectShow/MFT) and `ocav1decode` (`.obu`, MP4 `av01` and MKV) |
 | VP9 decoder (`oc-vp9`) | Working: profiles 0–3, 4:2:0/4:2:2/4:4:4/4:4:0, 8/10/12-bit, intra and inter (single/compound reference, NEWMV/NEARESTMV/ZEROMV modes, switchable interpolation filters), tiles, segmentation (validated on libvpx cyclic-refresh streams and spliced conforming streams), loop filter, superframes; bit exact vs FFmpeg/libvpx across the corpus including 720p, panic-free on 300 mutation trials. Wired into the codec registry (`occodecs`, DirectShow/MFT) and `ocvp9decode` (IVF and MP4 `vp09`). With AVX2 MC/loop-filter/output packing and parallel tile decoding over shared frame buffers it decodes the 2x2-tile 720p test stream faster than FFmpeg (0.56 s vs 0.66 s minimum wall time, 30 frames); the single-tile 720p stream remains ~2.4x slower than FFmpeg |
 | VP8 decoder (`oc-vp8`) | Working: RFC 6386 8-bit 4:2:0 keyframes and interframes, intra/inter prediction, segmentation, altref/golden/last reference refresh and copy, 1/2/4/8 token partitions, loop filter; bit exact vs FFmpeg/libvpx in `tests/vp8.ps1` (solid keyframe, inter motion, odd and larger sizes, 2-pass libvpx altref with hidden packets compared on shown frames, segmentation with 2/4/8 partitions, golden-refresh-heavy stream, and a hand-built `vp08` MP4 via `tests/vp8_mp4_gen.py`) and through MKV `V_VP8` in `tests/mkv.ps1`. Wired into the codec registry (`occodecs`, DirectShow/MFT) and `ocvp8decode` (IVF, MP4 `vp08`, MKV `V_VP8`). Reserved bitstream versions 4–7, experimental bitstreams and frames over 2^26 samples are rejected by name; damaged keyframes/interframes with missing references report errors rather than concealing. NEON, SSE2 and AVX2 kernels, and several frames at a time with threads; see [its speed](#speed-of-the-vp8-decoder) |
@@ -244,6 +245,7 @@ crates/oc-avi    RIFF/AVI demuxer: hdrl/movi, stream headers, idx1 index
 crates/oc-ts     MPEG-TS demuxer: PAT/PMT, PES, adaptation fields, PCR/PTS
 crates/oc-dts    DTS and DTS-HD decoder: core, extensions, lossless
 crates/oc-aac    AAC-LC decoder: Huffman, scalefactors, TNS, PNS, stereo tools
+crates/oc-aac-enc AAC-LC encoder: MDCT, masking, quantisation, noiseless coding
 crates/oc-mp3    MPEG audio (MPEG-1/2/2.5 Layers I, II, III) decoder
 crates/oc-alac   Apple Lossless decoder: cookie, adaptive Rice code, predictor
 crates/oc-caf    Core Audio Format reader
@@ -251,6 +253,8 @@ crates/oc-vorbis Vorbis I decoder: Ogg framing, codebooks, floor 1, residue, MDC
 crates/oc-wav    RIFF/WAVE reader and PCM writer
 crates/oc-heif   HEIF/HEIC still-image reader (hvc1/grid) with PNG/PPM output
 crates/oc-media platform-neutral types: Frame/Plane, CodecInfo, Config, Codec, Decoder
+crates/oc-image  PNG, JPEG, GIF, WebP and BMP decoders, PNG and JPEG encoders
+crates/oc-player playback core: containers, timing, seeks, video and audio frames
 crates/oc-codecs codec registry: adapters implementing oc-media::Codec, and ALL
 crates/oc-mft Media Foundation decoder transform (oc_mft.dll)
 crates/oc-dshow DirectShow decoder filter (oc_dshow.dll)
@@ -665,6 +669,17 @@ channels, 960-frame AAC and the Main/LTP/SSR object types by name rather than
 decoding them incorrectly. Output channel order follows the WAVE mask
 (`FL, FR, FC, LFE, BL, BR, ...`) for the standard 1.0–7.1 layouts.
 
+`oc-aac-enc` codes sound that has to change, such as with another volume. A
+threshold for the noise that is not heard comes from the energy of each band,
+how tonal it is, its neighbours and the packet before; the average bit rate moves
+all thresholds together. Books are chosen for the shortest sections, and scale
+factors that follow each other differ by 60 at most. Compared by hand on two
+pieces of music at 128 and 256 kbit/s, the ratio of signal to noise is 24 to 26 dB
+and 37 to 38 dB, that of CoreAudio 25 to 27 dB and 33 to 35 dB, and that of
+FFmpeg's encoder 26 to 32 dB and 28 to 37 dB; at 128 kbit/s and on noise the other
+two are better. Nobody has made a listening test. It runs at about 160 times real
+time on one core of an Apple M2.
+
 ### Apple Lossless
 
 `oc-alac` turns the magic cookie and the packets into integers of the stream's
@@ -741,22 +756,78 @@ fraction of pixels (~0.03%) differ from lcms2 by 1 LSB due to fixed-point
 rounding. The PNG encoder uses stored deflate blocks, so no compression
 library is needed.
 
-## Android HEIC viewer
+## OC Photos gallery (Android)
 
-`android/` holds a Phase-1 Android app so Android users can open
-iPhone `.heic` photos in the system *Open with* / share flow without a
-separate viewer download and regardless of device HEIF/MediaCodec
-support. A standalone Rust crate (`android/oc-heic-jni`,
-workspace-excluded) wraps `oc_heif::decode_rgba` behind a
-hand-rolled, zero-external-crate JNI boundary (packed RGBA + header,
-named `HEIC_UNSUPPORTED[kind]` errors); the Kotlin app is a plain
-framework `Activity` (no AndroidX) with pinch-zoom/pan, SAF picker,
-and PNG share via a minimal cache `ContentProvider`. Orientation is
-applied by the decoder, not again by the app. The Rust core is
-host-tested (`cargo test --manifest-path android/oc-heic-jni/Cargo.toml`)
-and type-checks for `aarch64-linux-android`; the APK build needs the
-Android SDK/NDK and has not been run yet — `android/README.md` has the
-exact steps and the verified/unverified split.
+`android/` holds **OC Photos**, an Android gallery app so users can
+browse and open iPhone `.heic` photos — whether or not the device
+handles HEIF itself — alongside JPEG/PNG/WebP/GIF. A standalone Rust
+crate (`android/oc-heic-jni`, workspace-excluded) wraps
+`oc_heif::decode_rgba` behind a hand-rolled, zero-external-crate JNI
+boundary (downscale-capped packed RGBA + v2 header, named
+`HEIC_UNSUPPORTED[kind]` errors), and `oc-image` for the other stills.
+Video goes through `oc-player`, which reads MP4, Matroska/WebM and WAV
+and decodes with the codec registry. The app opens a video with one
+thread, enough for a thumbnail or the first frame of a neighbouring
+page, and changes to one per core, up to eight, when it plays. Lost
+pictures are left out and lost audio is silent, and playback goes on.
+
+`oc_media::FrameInfo` says how samples stand for colours: primaries,
+transfer curve, matrix and range, from the video, and what that leaves
+open from the MP4 `colr` box or the Matroska `Colour` element.
+`oc-player` converts to RGB with that. If nobody names a matrix, it is
+that of BT.709 for HD and larger, and else of BT.601. HLG and PQ are
+mapped to a white of 203 cd/m² for screens and thumbnails that show SDR, with highlights up to 1000 cd/m²
+compressed as in BT.2390 and the result cut to the colours of BT.709.
+There is no exact answer for that step, so other players look a little
+different. Dolby Vision and HDR10+ metadata are not used, nor are other
+primaries of SDR video, such as Display P3.
+
+In the app, HDR video goes to the window with ten bits, its own curve and a
+data space that names it, where Android (9 and later) and the screen take that.
+An edited HDR video is coded as Main 10 with its curve, primaries and matrix
+(`android/oc-heic-jni/src/grade.rs`). Adjustments work on a scale on which 1 is
+the white of SDR and that goes on above it, up to the brightest light of the
+display that the video was made on if it says so. That display and the light
+levels (SMPTE ST 2086, CTA-861.3) are written as boxes and as SEI; the light
+levels only without a look, as they are not true with one.
+
+**Cuts between keyframes** (`trim.rs`, `trim_hevc.rs`, `trim_avc.rs`) keep every
+picture as it is, to the bit. Pictures that depend on removed ones are coded once
+more from what the decoder gives, without any loss, and in the place of the old
+ones, so that all others keep their coded data. In HEVC they use
+`cu_transquant_bypass_flag` and a picture parameter set of their own, the first
+one is a CRA picture, and those that are shown before it become RADL pictures.
+In H.264 they are I_PCM, the first one is an IDR picture, and slices after it get
+new headers, as numbers of frames count reference pictures. Slices do not name
+removed pictures any more. The pictures around a cut are decoded and compared
+afterwards. New pictures may take 32 MB, or as much as is kept, up to 96 MB.
+Above that, HEVC pictures up to the next keyframe are coded with a small loss.
+Interlaced H.264, long-term references, several sequence parameter sets and all
+other codecs are coded again as a whole.
+
+The sound of a cut video is copied as well, for the codecs in the table in
+`packets.rs`, which says what a packet has of the time around it. A window of AAC reaches
+over two packets, so the ones at a cut are decoded, silenced outside of the cut
+and coded again with the windows that they had, which lets the time aliasing of
+the packets next to them cancel as before. All other packets are the same bytes.
+Checked against FFmpeg for AAC of CoreAudio and of FFmpeg: no shift, the same
+samples two packets away from a cut, and 49 to 63 dB of signal to noise with those
+at the cut.
+
+The Kotlin app is plain framework Activities (no AndroidX):
+`GalleryActivity` (MediaStore library with Years/Months/All
+segments, date headers, pinch-to-change density, Albums incl.
+Favorites/Recents/HEIC/JPEG/PNG/Saved/Screenshots, Search, and
+long-press selection) and `ViewerActivity` (hand-rolled swipe pager,
+swipe-down dismiss, tap chrome, info sheet, favorite/delete/share/
+save/wallpaper/slideshow). Orientation for HEIC is applied by the
+decoder, not again by the app. The Rust core is host-tested
+(`cargo test --manifest-path android/oc-heic-jni/Cargo.toml`) and
+type-checks for `aarch64-linux-android`; debug and unsigned release
+APKs have been built locally with the SDK/NDK and contain both ABI
+`.so` files — `android/README.md` has the exact bootstrap/build
+steps and the verified/unverified split (on-device runtime still
+outstanding).
 
 ## Testing
 

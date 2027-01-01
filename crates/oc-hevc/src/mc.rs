@@ -147,6 +147,23 @@ pub fn predict<T: Predicted>(
     Ok(())
 }
 
+/// Predicts a block from a plane that has all rows it needs: `data` is `width` by
+/// `height` samples. For encoders.
+#[allow(clippy::too_many_arguments)]
+pub fn predict_from<T: Predicted>(
+    (data, width, height): (&[T], usize, usize),
+    bit_depth: u32,
+    at: Position,
+    size: (usize, usize),
+    chroma: bool,
+    scratch: &mut Scratch,
+    dst: &mut [T],
+    stride: usize,
+) {
+    assert!(width > 0 && data.len() / width >= height);
+    filter(Source { data, top: 0, width, height }, bit_depth, at, size, chroma, scratch, Target::Put, dst, stride);
+}
+
 /// Predicts a block from two pictures with vectors of whole samples: their
 /// rounded mean. Returns false when that takes more, and nothing is written.
 pub fn average_whole<T: Predicted>(

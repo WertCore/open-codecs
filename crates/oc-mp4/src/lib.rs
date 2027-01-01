@@ -7,6 +7,7 @@ pub mod bytes;
 mod fragment;
 pub mod hvcc;
 pub mod mux;
+pub mod mux_tracks;
 
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};

@@ -3,6 +3,25 @@
 version = 3
 
 [[package]]
+name = "oc-aac"
+version = "0.1.0"
+
+[[package]]
+name = "oc-aac-enc"
+version = "0.1.0"
+dependencies = [
+ "oc-aac",
+ "oc-bitstream",
+]
+
+[[package]]
+name = "oc-alac"
+version = "0.1.0"
+dependencies = [
+ "oc-bitstream",
+]
+
+[[package]]
 name = "oc-av1"
 version = "0.1.0"
 dependencies = [
@@ -10,14 +29,53 @@ dependencies = [
 ]
 
 [[package]]
+name = "oc-avc"
+version = "0.1.0"
+dependencies = [
+ "oc-threads",
+]
+
+[[package]]
+name = "oc-avi"
+version = "0.1.0"
+
+[[package]]
 name = "oc-bitstream"
 version = "0.1.0"
+
+[[package]]
+name = "oc-codecs"
+version = "0.1.0"
+dependencies = [
+ "oc-av1",
+ "oc-avc",
+ "oc-avi",
+ "oc-bitstream",
+ "oc-hevc",
+ "oc-media",
+ "oc-mp4",
+ "oc-ts",
+ "oc-vp8",
+ "oc-vp9",
+ "oc-vvc",
+]
 
 [[package]]
 name = "oc-heic-jni"
 version = "0.1.0"
 dependencies = [
+ "oc-aac",
+ "oc-aac-enc",
+ "oc-avc",
+ "oc-bitstream",
  "oc-heif",
+ "oc-hevc",
+ "oc-hevc-enc",
+ "oc-image",
+ "oc-media",
+ "oc-mkv",
+ "oc-mp4",
+ "oc-player",
 ]
 
 [[package]]
@@ -26,6 +84,8 @@ version = "0.1.0"
 dependencies = [
  "oc-av1",
  "oc-hevc",
+ "oc-inflate",
+ "oc-media",
  "oc-mp4",
 ]
 
@@ -38,12 +98,89 @@ dependencies = [
 ]
 
 [[package]]
+name = "oc-hevc-enc"
+version = "0.1.0"
+dependencies = [
+ "oc-bitstream",
+ "oc-hevc",
+ "oc-mp4",
+]
+
+[[package]]
+name = "oc-image"
+version = "0.1.0"
+dependencies = [
+ "oc-media",
+ "oc-vp8",
+]
+
+[[package]]
+name = "oc-inflate"
+version = "0.1.0"
+
+[[package]]
+name = "oc-media"
+version = "0.1.0"
+
+[[package]]
+name = "oc-mkv"
+version = "0.1.0"
+dependencies = [
+ "oc-inflate",
+]
+
+[[package]]
+name = "oc-mp3"
+version = "0.1.0"
+
+[[package]]
 name = "oc-mp4"
+version = "0.1.0"
+dependencies = [
+ "oc-bitstream",
+ "oc-inflate",
+]
+
+[[package]]
+name = "oc-player"
+version = "0.1.0"
+dependencies = [
+ "oc-aac",
+ "oc-alac",
+ "oc-codecs",
+ "oc-media",
+ "oc-mkv",
+ "oc-mp3",
+ "oc-mp4",
+ "oc-wav",
+]
+
+[[package]]
+name = "oc-threads"
+version = "0.1.0"
+
+[[package]]
+name = "oc-ts"
+version = "0.1.0"
+
+[[package]]
+name = "oc-vp8"
+version = "0.1.0"
+dependencies = [
+ "oc-threads",
+]
+
+[[package]]
+name = "oc-vp9"
+version = "0.1.0"
+
+[[package]]
+name = "oc-vvc"
 version = "0.1.0"
 dependencies = [
  "oc-bitstream",
 ]
 
 [[package]]
-name = "oc-threads"
+name = "oc-wav"
 version = "0.1.0"

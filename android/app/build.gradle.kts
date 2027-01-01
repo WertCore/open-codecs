@@ -4,18 +4,18 @@ plugins {
 }
 
 android {
-    namespace = "org.opencodecs.heicviewer"
+    namespace = "org.opencodecs.ocphotos"
     // Android 8.0 (API 26): adaptive launcher icons, modern SAF, and
     // the scoped-storage-friendly intent flows this viewer relies on,
     // while covering essentially every device in use.  See README.
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "org.opencodecs.heicviewer"
+        applicationId = "org.opencodecs.ocphotos"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 2
+        versionName = "1.0.0"
 
         // The native library arrives prebuilt in jniLibs (built from
         // android/oc-heic-jni with cargo-ndk; see android/README.md).
@@ -52,9 +52,10 @@ android {
     }
 }
 
-// Deliberately no dependencies: MainActivity is a framework
-// android.app.Activity and sharing uses a framework ContentProvider,
-// so the app builds with only the Android SDK platform.  Adding
-// AndroidX later is a one-line change here plus the manifest theme.
+// Deliberately nothing at run time: the activities are framework
+// android.app.Activity and sharing uses a framework ContentProvider, so
+// the app builds with only the Android SDK platform.  JUnit is for the
+// tests of src/test, which need no device: ./gradlew test
 dependencies {
+    testImplementation("junit:junit:4.13.2")
 }

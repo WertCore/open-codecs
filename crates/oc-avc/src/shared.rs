@@ -37,6 +37,8 @@ pub struct FrameDesc {
     pub crop_top: usize,
     /// 0 (monochrome) or 1 (4:2:0).
     pub chroma_format_idc: u32,
+    /// As in [`Picture`].
+    pub color: ([u8; 3], bool),
     /// Identity among the pictures the decoder holds at one time.
     pub id: u8,
 }
@@ -291,6 +293,7 @@ impl SharedPicture {
             crop_top: d.crop_top,
             bit_depth: 8,
             chroma_format_idc: d.chroma_format_idc,
+            color: d.color,
             sub_w,
             sub_h,
             y: plane(0),

@@ -8,8 +8,23 @@
 //! installer change.
 
 pub mod convert;
+pub mod hdr;
 
 use std::sync::Arc;
+
+/// The largest picture that the image formats decode, in pixels. The largest
+/// photos of phones have 200 million.
+pub const MAX_PICTURE_PIXELS: usize = 1 << 28;
+
+/// The most memory for one form of a picture, such as its samples or its
+/// coefficients: four bytes for each pixel of the largest one.
+pub const MAX_PICTURE_BYTES: usize = 4 * MAX_PICTURE_PIXELS;
+
+/// The pixels of a picture whose size a file claims, or `None` if there are more
+/// than [`MAX_PICTURE_PIXELS`]. To be asked before memory is taken for it.
+pub fn picture_area(width: usize, height: usize) -> Option<usize> {
+    width.checked_mul(height).filter(|&area| area <= MAX_PICTURE_PIXELS)
+}
 
 /// Chroma sampling of decoded frames.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -170,11 +185,60 @@ impl Plane {
             .samples(self.component)
             .range(start..start + self.width)
     }
+
+    /// All samples from the first one on, and how far it is from row to row, to
+    /// read them in another order.
+    pub fn samples(&self) -> (Samples<'_>, usize) {
+        let samples = self.buffer.samples(self.component);
+        (samples.range(self.start.min(samples.len())..samples.len()), self.stride)
+    }
 }
 
 impl std::fmt::Debug for Plane {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "Plane({}x{})", self.width, self.height)
+    }
+}
+
+/// How samples stand for colours, in the numbers of ITU-T H.273, where 2 is
+/// for unspecified. The default is a stream that says nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Color {
+    pub primaries: u8,
+    pub transfer: u8,
+    pub matrix: u8,
+    /// Whether samples use all values of their depth, or 16 to 235 (240 for
+    /// chroma) of 256.
+    pub full_range: bool,
+}
+
+impl Color {
+    pub const UNSPECIFIED: u8 = 2;
+
+    /// Fills in what is not specified, for a stream in a container that says
+    /// more.
+    pub fn or(self, other: Color) -> Color {
+        let or = |value, other| match value {
+            Color::UNSPECIFIED => other,
+            _ => value,
+        };
+        Color {
+            primaries: or(self.primaries, other.primaries),
+            transfer: or(self.transfer, other.transfer),
+            matrix: or(self.matrix, other.matrix),
+            full_range: self.full_range || other.full_range && self == Color::default(),
+        }
+    }
+}
+
+impl Default for Color {
+    fn default() -> Color {
+        Color {
+            primaries: Color::UNSPECIFIED,
+            transfer: Color::UNSPECIFIED,
+            matrix: Color::UNSPECIFIED,
+            full_range: false,
+        }
     }
 }
 
@@ -185,6 +249,7 @@ pub struct FrameInfo {
     pub height: usize,
     pub bit_depth: u8,
     pub chroma: Chroma,
+    pub color: Color,
 }
 
 /// A decoded picture as planar samples. It may share them with the decoder,
@@ -359,6 +424,20 @@ mod tests {
     }
 
     #[test]
+    fn a_container_fills_in_colours() {
+        let color = |primaries, transfer, matrix, full_range| Color {
+            primaries,
+            transfer,
+            matrix,
+            full_range,
+        };
+        let container = color(9, 18, 9, true);
+        assert_eq!(Color::default().or(container), container);
+        assert_eq!(color(1, 2, 1, false).or(container), color(1, 18, 1, false));
+        assert_eq!(container.or(color(1, 1, 1, false)), container);
+    }
+
+    #[test]
     fn planar_output_takes_as_many_bytes_as_the_depth_needs() {
         let frame = |bit_depth, y: Plane| Frame {
             info: FrameInfo {
@@ -366,6 +445,7 @@ mod tests {
                 height: 1,
                 bit_depth,
                 chroma: Chroma::Yuv420,
+                color: Color::default(),
             },
             y,
             u: Some(Plane::new(vec![3u8], 1, 1)),

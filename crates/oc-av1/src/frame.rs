@@ -910,6 +910,17 @@ fn frame_size(
     } else {
         (seq.max_frame_width, seq.max_frame_height)
     };
+    // Before memory is taken for it: two bytes a sample, and 2^30 in all. The
+    // largest level has 35 million pixels.
+    let half_samples = match seq.color {
+        color if color.mono_chrome => 2,
+        color if color.subsampling_x && color.subsampling_y => 3,
+        color if color.subsampling_x => 4,
+        _ => 6,
+    };
+    if fw as u64 * fh as u64 > (1 << 30) / half_samples {
+        return Err(Error::Invalid("picture is too large"));
+    }
     *upscaled_width = fw;
     *frame_height = fh;
 

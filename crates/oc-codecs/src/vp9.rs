@@ -8,7 +8,7 @@
 
 use std::collections::VecDeque;
 
-use oc_media::{fourcc, Chroma, Codec, CodecInfo, Config, Decoder as FrameDecoder, Frame, FrameInfo, Plane};
+use oc_media::{fourcc, Chroma, Codec, CodecInfo, Color, Config, Decoder as FrameDecoder, Frame, FrameInfo, Plane};
 
 /// The VP9 codec descriptor.
 pub static VP9: Vp9 = Vp9;
@@ -108,6 +108,20 @@ fn frame_of(img: oc_vp9::Decoded) -> Result<Frame, String> {
     let (width, height) = (img.width as usize, img.height as usize);
     let pw = (width + (1 << shift_x) - 1) >> shift_x;
     let ph = (height + (1 << shift_y) - 1) >> shift_y;
+    // The header only names the matrix. What it has no number for in H.273 is
+    // unspecified.
+    let color = Color {
+        matrix: match img.color_space {
+            1 | 3 => 6,
+            2 => 1,
+            4 => 7,
+            5 => 9,
+            7 => 0,
+            _ => Color::UNSPECIFIED,
+        },
+        full_range: img.color_range,
+        ..Color::default()
+    };
     let [y, u, v] = img.planes;
     Ok(Frame {
         info: FrameInfo {
@@ -115,6 +129,7 @@ fn frame_of(img: oc_vp9::Decoded) -> Result<Frame, String> {
             height,
             bit_depth: img.bit_depth,
             chroma,
+            color,
         },
         y: Plane::new(y, width, height),
         u: Some(Plane::new(u, pw, ph)),
@@ -165,9 +180,12 @@ mod tests {
             bit_depth: 8,
             subsampling_x: false,
             subsampling_y: true,
+            color_space: 2,
+            color_range: true,
         };
         let frame = frame_of(img).unwrap();
         assert_eq!(frame.info.chroma, Chroma::Yuv440);
+        assert_eq!((frame.info.color.matrix, frame.info.color.full_range), (1, true));
         let u = frame.u.expect("chroma plane present");
         assert_eq!((u.width(), u.height()), (4, 2));
     }

@@ -669,7 +669,12 @@ impl Decoder {
         let (left, top) = sps.crop_origin();
         let (width, height) = sps.crop_window();
         let window = [left, top, width, height].map(|v| v as usize);
-        let frame = Arc::new(Frame::new(format_of(&sps), poc, window, sps.log2_ctb, &self.pool));
+        let color = sps.vui.as_ref().map_or(([2; 3], false), |vui| {
+            let color = [vui.colour_primaries, vui.transfer_characteristics, vui.matrix_coeffs];
+            (color.map(|value| value.unwrap_or(2)), vui.video_full_range)
+        });
+        let (format, log2_ctb) = (format_of(&sps), sps.log2_ctb);
+        let frame = Arc::new(Frame::new(format, poc, window, color, log2_ctb, &self.pool));
         let writer = Writer::new(&frame);
         self.refs.push(Arc::clone(&frame));
         if sh.pic_output_flag {
@@ -3397,7 +3402,7 @@ mod tests {
     fn a_picture_is_never_its_own_reference() {
         let sps = Sps { log2_max_poc_lsb: 4, ..Sps::default() };
         let format = Format { width: 16, height: 16, bit_depth: [8, 8], chroma_format_idc: 1 };
-        let frame = |poc| Arc::new(Frame::new(format, poc, [0, 0, 16, 16], 4, &Arc::default()));
+        let frame = |poc| Arc::new(Frame::new(format, poc, [0, 0, 16, 16], ([2; 3], false), 4, &Arc::default()));
         let (older, own) = (frame(4), frame(5));
         let lt = |poc_lsb| crate::slice_header::LongTermRef { poc_lsb, used: true, ..Default::default() };
         let slice = SliceHeader {

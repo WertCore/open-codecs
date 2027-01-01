@@ -1,27 +1,215 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">OC HEIC Viewer</string>
+    <string name="app_name">OC Photos</string>
 
-    <string name="open_image">Open HEIC photo</string>
-    <string name="share_png">Share as PNG</string>
-    <string name="zoom_in">Zoom in</string>
-    <string name="zoom_out">Zoom out</string>
-    <string name="zoom_reset">Reset zoom</string>
-    <string name="image_description">Decoded HEIC photo</string>
+    <!-- Gallery -->
 
-    <string name="no_image_title">No photo open</string>
-    <string name="no_image_body">Open a .heic / .heif photo, or find this app in the system share sheet or “Open with” menu for iPhone photos.</string>
+    <!-- Viewer toolbar -->
+    <string name="share">Share</string>
+    <string name="share_failed">Could not prepare the items to share.</string>
+    <string name="share_photo_selected">1 Photo Selected</string>
+    <string name="share_photos_selected">%1$d Photos Selected</string>
+    <string name="share_video_selected">1 Video Selected</string>
+    <string name="share_videos_selected">%1$d Videos Selected</string>
+    <string name="share_items_selected">%1$d Items Selected</string>
+    <string name="share_options">Options</string>
+    <string name="share_format_jpeg">JPEG</string>
+    <string name="share_format_png">PNG</string>
+    <string name="share_format_original">Original</string>
+    <string name="share_video_original">Videos share without re-encoding.</string>
+    <string name="share_location_included">Location Included</string>
+    <string name="share_location_possible">May Include Location</string>
+    <string name="share_preparing">Preparing…</string>
+    <string name="share_add_album">Add to Album</string>
+    <string name="share_open_with">Share with Another App</string>
+    <string name="share_set_wallpaper">Set as Wallpaper</string>
+    <string name="share_saved_count">%1$d saved to Pictures/Movies</string>
+    <string name="share_save_failed">Could not save the selected items.</string>
+    <string name="share_apps">Apps</string>
+    <string name="share_more_apps">More</string>
+    <string name="share_app_chooser">Share with…</string>
+    <string name="share_select_hint">Select items to share</string>
+    <string name="jpeg_quality">JPEG quality: %1$d</string>
+    <string name="jpeg_quality_description">JPEG export quality from 10 to 100</string>
 
-    <string name="loading">Decoding photo…</string>
-    <string name="decode_failed">Could not decode this image.</string>
-    <string name="unsupported_brotli">Unsupported HEIF tail: brotli generic compression. This file cannot be decoded yet.</string>
-    <string name="unsupported_uncC_block">Unsupported HEIF tail: uncC block packing. This file cannot be decoded yet.</string>
-    <string name="unsupported_mini_hdr">Unsupported HEIF tail: mini HDR / gain-map image. This file cannot be decoded yet.</string>
-    <string name="unsupported_msf1_sequence">Unsupported HEIF tail: image sequence (msf1). Still-image viewing covers single photos only.</string>
-    <string name="unsupported_icc">Unsupported HEIF tail: ICC colour profile. This file cannot be decoded yet.</string>
-    <string name="unsupported_feature">Unsupported HEIF feature in this file.</string>
-    <string name="invalid_file">This file is not a supported HEIF/HEIC still image.</string>
-    <string name="native_missing">The native HEIC decoder library is missing from this build (liboc_heic_jni.so).</string>
-    <string name="share_failed">Could not prepare the PNG to share.</string>
+    <string name="info">Info</string>
+    <string name="edit">Edit</string>
+    <string name="done">Done</string>
+    <string name="revert">Revert</string>
+    <string name="discard_question">Discard the changes?</string>
+    <string name="discard">Discard</string>
+    <string name="keep_editing">Keep editing</string>
+    <string name="video_editor_title">VIDEO</string>
+    <string name="video_editor_title_hdr">VIDEO · HDR</string>
+    <string name="video_editor_hdr_description">HDR video. An edited video stays HDR.</string>
+    <string name="video_tool_video">Video</string>
+    <string name="video_tool_audio">Audio Mix</string>
+    <string name="video_audio_mute">Mute audio</string>
+    <string name="video_audio_volume">Volume</string>
+    <string name="video_trim">Trim</string>
+    <string name="video_open_failed">Could not open the video.</string>
+    <string name="video_exporting">Saving video…</string>
+    <string name="video_exporting_percent">Saving video… %1$d%%</string>
+    <string name="video_export_failed">Could not save the video.</string>
+    <string name="video_export_no_space">There is not enough free storage to save the video.</string>
+    <string name="video_export_sound_parts">The sound of this video is too long to save. Mute the video to save it without sound.</string>
+    <string name="video_export_cancelling">Cancelling…</string>
+    <string name="video_export_size">Size</string>
+    <string name="video_export_size_original">Original (%1$d × %2$d)</string>
+    <string name="video_export_size_edge">%1$dp</string>
+    <string name="video_saved">Saved as a new video. The original is unchanged.</string>
+    <string name="video_export_sound_cut">This video can\'t be trimmed with its sound. Mute the video or save it at full length.</string>
+    <string name="video_export_sound_volume">The volume of this video\'s sound can\'t be changed. Set it to 100% or mute the video.</string>
+    <string name="video_audio_export_note">The saved video has this volume. A muted video is saved without sound.</string>
+    <string name="edit_adjust">Adjust</string>
+    <string name="edit_filters">Filters</string>
+    <string name="edit_crop">Crop</string>
+    <string name="edit_straighten">Straighten</string>
+    <string name="edit_rotate">Rotate</string>
+    <string name="edit_flip">Flip</string>
+    <string name="edit_aspect">Aspect ratio</string>
+    <string name="edit_aspect_short">Aspect</string>
+    <string name="edit_filter_strength">Filter strength</string>
+    <string name="close">Close</string>
+    <string name="cancel">Cancel</string>
+    <string name="back">Back</string>
+    <string name="more">More</string>
+
+    <!-- Image descriptions -->
+    <string name="image_description">Photo</string>
+    <string name="image_description_dims">Photo, %1$d by %2$d pixels</string>
+    <string name="loading">Loading…</string>
+
+    <!-- Motion photos -->
+    <string name="motion_photo">Motion photo</string>
+    <string name="motion_badge">Motion</string>
+    <string name="motion_play">Motion photo. Play</string>
+    <string name="motion_save_video">Save as video</string>
+    <string name="motion_save_still">Save without motion</string>
+    <string name="sound_unsupported">Sound not supported</string>
+    <string name="video_sound_kept">The sound of this video cannot be played here. A saved video keeps it.</string>
+    <string name="video_sound_lost">The sound of this video is not supported. A saved video has no sound.</string>
+    <string name="save_no_space">There is not enough free storage to save this.</string>
+
+    <!-- Viewer navigation -->
+    <string name="thumbnail_strip">Photo strip</string>
+
+    <!-- More menu -->
+    <string name="save_copy">Save copy</string>
+    <string name="save_done">Saved as a new file. The original is unchanged.</string>
+    <string name="save_failed">Could not save the image.</string>
+    <string name="set_wallpaper">Wallpaper</string>
+    <string name="wallpaper_done">Wallpaper set.</string>
+    <string name="wallpaper_failed">Could not set the wallpaper.</string>
+    <string name="slideshow_start">Start slideshow</string>
+
+    <!-- Info sheet -->
+    <string name="info_description">Image information</string>
+    <string name="info_folder">Folder: %1$s</string>
+    <string name="info_hdr">HDR</string>
+    <string name="info_megapixels">%1$.1f MP</string>
+    <string name="bytes_unit">%1$d B</string>
+    <string name="kib_unit">%1$.1f KiB</string>
+    <string name="mib_unit">%1$.2f MiB</string>
+
+    <!-- Format errors -->
+    <string name="unsupported_image">This photo is damaged or of a kind that is not supported.</string>
+    <string name="video_unsupported">This video is damaged or of a kind that is not supported.</string>
+    <string name="video_broken">This video cannot be played any further.</string>
+    <string name="file_gone">This file cannot be opened. It may have been moved or deleted.</string>
+    <string name="native_missing">A part of the app is missing. Please install it again.</string>
+    <string name="video_play">Play video</string>
+    <string name="video_pause">Pause video</string>
+    <string name="video_seek">Seek</string>
+    <string name="video_description">Video</string>
+    <string name="decode_failed">Could not open this photo.</string>
+    <string name="out_of_memory">This is too large for the memory of this device.</string>
     <string name="dimensions">%1$d × %2$d</string>
+
+    <!-- Gallery tabs -->
+    <string name="tab_library">Library</string>
+    <string name="tab_collections">Collections</string>
+    <string name="tab_search">Search</string>
+    <string name="seg_years">Years</string>
+    <string name="seg_months">Months</string>
+    <string name="seg_all">All</string>
+    <string name="search_hint">Search photos</string>
+
+    <!-- Collections -->
+    <string name="section_albums">Albums</string>
+    <string name="section_utilities">Utilities</string>
+    <string name="section_media_types">Media Types</string>
+    <string name="collection_all_photos">All Photos</string>
+    <string name="collection_captured">Captured by Me</string>
+    <string name="collection_shared_folders">Shared Folders</string>
+    <string name="album_favorites">Favorites</string>
+    <string name="album_recents">Recents</string>
+    <string name="album_saved">Saved by OC Photos</string>
+    <string name="album_screenshots">Screenshots</string>
+    <string name="album_deleted">Recently Deleted</string>
+    <string name="section_folders">Folders</string>
+    <string name="media_photos">Photos</string>
+    <string name="media_videos">Videos</string>
+    <string name="media_gifs">GIFs</string>
+
+    <!-- Empty / permission -->
+    <string name="media_permission_title">Your photos stay on this device</string>
+    <string name="media_permission_body">Allow access to see your photos and videos here.</string>
+    <string name="media_permission_settings">Allow access to photos and videos in the settings to see them here.</string>
+    <string name="grant_permission">Allow access</string>
+    <string name="open_settings">Open settings</string>
+    <string name="partial_access">You see only the photos that you have chosen.</string>
+    <string name="partial_access_change">Change</string>
+    <string name="empty_library_title">No photos or videos</string>
+    <string name="empty_library_body">Take some with the camera, or open files from another app.</string>
+    <string name="empty_album_title">Nothing in this album</string>
+    <string name="empty_deleted_title">Nothing was deleted</string>
+    <string name="empty_deleted_body">Deleted photos and videos stay here for 30 days.</string>
+    <string name="no_search_results">No results</string>
+    <string name="no_search_results_body">Try a name, a folder, a month or a year.</string>
+
+    <!-- Selection -->
+    <string name="select">Select</string>
+    <string name="select_all">Select All</string>
+    <string name="select_none">Select None</string>
+    <string name="favorite_add">Add to Favorites</string>
+    <string name="favorite_remove">Remove from Favorites</string>
+    <plurals name="favorites_added">
+        <item quantity="one">%1$d item added to Favorites</item>
+        <item quantity="other">%1$d items added to Favorites</item>
+    </plurals>
+    <string name="delete">Delete</string>
+    <string name="delete_confirm_title">Delete?</string>
+    <string name="restore">Recover</string>
+    <plurals name="delete_forever_body">
+        <item quantity="one">%1$d item is not in the media library of this device. It will be deleted at once and cannot be recovered.</item>
+        <item quantity="other">%1$d items are not in the media library of this device. They will be deleted at once and cannot be recovered.</item>
+    </plurals>
+    <!-- %1$d items with %2$d files; at least one is a photo with its video. -->
+    <plurals name="delete_with_videos">
+        <item quantity="one">The photo and its video will be deleted (%2$d files).</item>
+        <item quantity="other">%1$d items will be deleted, with the videos of motion photos (%2$d files).</item>
+    </plurals>
+    <plurals name="days_left">
+        <item quantity="one">%1$d day</item>
+        <item quantity="other">%1$d days</item>
+    </plurals>
+    <string name="favorite_state">Favorite</string>
+    <string name="delete_done">Deleted.</string>
+    <string name="moved_to_deleted">Moved to Recently Deleted.</string>
+    <string name="delete_failed">Could not delete everything.</string>
+
+    <!-- Accessibility -->
+    <string name="sel_count">%1$d selected</string>
+    <string name="sel_none">Select items</string>
+    <string name="grid_density_description">Pinch the library to change the number of columns</string>
+    <string name="album_open_description">Open %1$s</string>
+    <plurals name="item_count">
+        <item quantity="one">%1$d item</item>
+        <item quantity="other">%1$d items</item>
+    </plurals>
+
+    <!-- Overflow menu -->
+    <string name="action_import">Open files</string>
+    <string name="action_columns_reset">Reset columns</string>
 </resources>

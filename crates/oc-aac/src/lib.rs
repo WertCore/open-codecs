@@ -16,7 +16,8 @@
 mod bitreader;
 mod huffman;
 mod imdct;
-mod tables;
+#[doc(hidden)]
+pub mod tables;
 
 use std::fmt;
 
@@ -171,6 +172,17 @@ pub fn parse_adts(data: &[u8]) -> Result<AdtsHeader, Error> {
 
 /// Parse an `AudioSpecificConfig` (ISO/IEC 14496-3).
 pub fn parse_audio_specific_config(data: &[u8]) -> Result<Config, Error> {
+    parse_config(data, false)
+}
+
+/// Like [`parse_audio_specific_config`], but for HE-AAC it describes the
+/// AAC-LC stream inside. That has all but the highest tones, half of the
+/// sample rate, and with parametric stereo only one channel.
+pub fn parse_core_config(data: &[u8]) -> Result<Config, Error> {
+    parse_config(data, true)
+}
+
+fn parse_config(data: &[u8], core: bool) -> Result<Config, Error> {
     let mut br = BitReader::new(data);
     let mut object_type = br.read(5)? as u8;
     if object_type == 31 {
@@ -184,10 +196,17 @@ pub fn parse_audio_specific_config(data: &[u8]) -> Result<Config, Error> {
             .get(sample_rate_index as usize)
             .ok_or(Error::InvalidData("invalid sample rate index"))?
     };
-    if object_type == 5 || object_type == 29 {
+    let extended = object_type == 5 || object_type == 29;
+    if extended && !core {
         return Err(Error::Unsupported("SBR/parametric stereo is not supported"));
     }
     let channel_config = br.read(4)? as u8;
+    if extended {
+        if br.read(4)? == 15 {
+            br.read(24)?;
+        }
+        object_type = br.read(5)? as u8;
+    }
     let config = Config::new(object_type, sample_rate_index, channel_config)?;
     // GASpecificConfig for the LC family.
     let frame_length_flag = br.read_bool()?;
@@ -355,6 +374,7 @@ pub struct Decoder {
     config: Config,
     channels: Vec<Channel>,
     random_state: i32,
+    core_only: bool,
 }
 
 impl Decoder {
@@ -366,11 +386,25 @@ impl Decoder {
             config,
             channels: (0..config.channels).map(|_| Channel::new()).collect(),
             random_state: 0x1f2e_3d4c,
+            core_only: false,
         })
+    }
+
+    /// A decoder that takes HE-AAC as well, but gives only the AAC-LC stream
+    /// inside; see [`parse_core_config`].
+    pub fn new_core(config: Config) -> Result<Self, Error> {
+        Ok(Decoder { core_only: true, ..Decoder::new(config)? })
     }
 
     pub fn config(&self) -> Config {
         self.config
+    }
+
+    /// `window_sequence` and `window_shape` of a channel in the last frame. Channels
+    /// are in the order of the stream.
+    pub fn window(&self, channel: usize) -> (u8, bool) {
+        let ics = &self.channels[channel].ics;
+        (ics.window_sequence, ics.window_shape)
     }
 
     /// Decode one raw data block (the ADTS payload, without the header).
@@ -413,7 +447,7 @@ impl Decoder {
                 2 => return Err(Error::Unsupported("coupling channel element")),
                 4 => skip_data_stream_element(&mut br)?,
                 5 => skip_program_config_element(&mut br)?,
-                6 => skip_fill_element(&mut br, _tag as usize)?,
+                6 => skip_fill_element(&mut br, _tag as usize, self.core_only)?,
                 _ => return Err(Error::InvalidData("unknown element id")),
             }
         }
@@ -1166,7 +1200,7 @@ fn skip_data_stream_element(br: &mut BitReader) -> Result<(), Error> {
     Ok(())
 }
 
-fn skip_fill_element(br: &mut BitReader, count: usize) -> Result<(), Error> {
+fn skip_fill_element(br: &mut BitReader, count: usize, core_only: bool) -> Result<(), Error> {
     let mut count = count;
     if count == 15 {
         // The second count can be 0.
@@ -1177,9 +1211,10 @@ fn skip_fill_element(br: &mut BitReader, count: usize) -> Result<(), Error> {
     }
     // The first four bits are the extension type.  SBR (HE-AAC) and
     // SBR+PS ride in a FIL element under an AAC-LC ADTS header, so detect
-    // them here and reject rather than decoding the LC core alone.
+    // them here and reject rather than decoding the LC core alone, unless that
+    // is what the caller asked for.
     let ext = br.read(4)?;
-    if ext == 0x0D || ext == 0x0E {
+    if !core_only && (ext == 0x0D || ext == 0x0E) {
         return Err(Error::Unsupported("SBR (HE-AAC) is not supported"));
     }
     br.skip(count * 8 - 4)?;
@@ -1257,7 +1292,7 @@ mod tests {
             let mut data = vec![0; 1 + length];
             data[0] = second;
             let mut br = BitReader::new(&data);
-            skip_fill_element(&mut br, 15).unwrap();
+            skip_fill_element(&mut br, 15, false).unwrap();
             assert_eq!(br.bits_left(), 0);
         }
     }

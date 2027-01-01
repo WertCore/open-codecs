@@ -32,6 +32,7 @@ oc-alac = { path = "../oc-alac" }
 oc-caf = { path = "../oc-caf" }
 oc-wav = { path = "../oc-wav" }
 oc-heif = { path = "../oc-heif" }
+oc-player = { path = "../oc-player" }
 oc-dts = { path = "../oc-dts" }
 oc-vorbis = { path = "../oc-vorbis" }
 

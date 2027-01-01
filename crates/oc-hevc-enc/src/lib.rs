@@ -16,6 +16,14 @@
 //! the decoder's inverse transform — so FFmpeg, libde265 and our
 //! decoder all accept the stream and agree on it sample for sample.
 
+mod cabac;
+mod kernels;
+mod splice;
+mod video;
+
+pub use splice::{Place, Samples, SpliceEncoder};
+pub use video::{EncodedFrame, VideoConfig, VideoEncoder};
+
 use oc_bitstream::BitWriter;
 use oc_hevc::cabac::ContextModel;
 use oc_hevc::contexts::{
@@ -69,6 +77,9 @@ pub enum Error {
     InvalidQp,
     /// Input buffer shorter than one 4:2:0 frame.
     InputTooShort,
+    /// Neither 8 nor 10 bits, or a picture with the other number of them, or a
+    /// stream with samples or tools that are not supported.
+    InvalidDepth,
 }
 
 impl std::fmt::Display for Error {
@@ -77,6 +88,7 @@ impl std::fmt::Display for Error {
             Error::InvalidSize => write!(f, "picture dimensions must be multiples of 64"),
             Error::InvalidQp => write!(f, "qp must be in 0..=51"),
             Error::InputTooShort => write!(f, "input does not hold a full frame"),
+            Error::InvalidDepth => write!(f, "bit depth is not that of the encoder, or not 8 or 10"),
         }
     }
 }

@@ -18,6 +18,9 @@ use crate::nal::NalHeader;
 /// Maximum luma picture dimension accepted by the SPS sanity
 /// checks (H.266 level bound, samples per side).
 pub const MAX_PIC_DIMENSION_IN_LUMA_SAMPLES: u32 = 32768;
+/// Larger pictures are refused before memory is taken for them; the largest
+/// level has 142 million.
+const MAX_PIC_SAMPLES: u32 = 1 << 28;
 
 /// Run `f` on a BitReader over the RBSP of `nal[2..]`.
 fn with_rbsp<T>(
@@ -573,6 +576,7 @@ impl Sps {
                 || pic_height_max_in_luma_samples == 0
                 || pic_width_max_in_luma_samples > MAX_PIC_DIMENSION_IN_LUMA_SAMPLES
                 || pic_height_max_in_luma_samples > MAX_PIC_DIMENSION_IN_LUMA_SAMPLES
+                || pic_width_max_in_luma_samples * pic_height_max_in_luma_samples > MAX_PIC_SAMPLES
             {
                 return Err(Error::InvalidParameterSet(
                     "pic_width_max/pic_height_max_in_luma_samples out of range",
@@ -1241,6 +1245,7 @@ impl Pps {
                 || pic_height_in_luma_samples == 0
                 || pic_width_in_luma_samples > MAX_PIC_DIMENSION_IN_LUMA_SAMPLES
                 || pic_height_in_luma_samples > MAX_PIC_DIMENSION_IN_LUMA_SAMPLES
+                || pic_width_in_luma_samples * pic_height_in_luma_samples > MAX_PIC_SAMPLES
             {
                 return Err(Error::InvalidParameterSet(
                     "pps pic_width/pic_height_in_luma_samples out of range",

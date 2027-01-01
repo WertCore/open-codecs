@@ -148,6 +148,7 @@ mod tests {
                 height,
                 bit_depth,
                 chroma,
+                color: Default::default(),
             },
             y: plane(width, height, |x, y| (x + y) as u16),
             u: Some(plane(width / sub_w, height / sub_h, |_, _| 100)),

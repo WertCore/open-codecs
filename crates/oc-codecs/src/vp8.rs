@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use oc_media::{
-    fourcc, Buffer, Chroma, Codec, CodecInfo, Config, Decoder as FrameDecoder, Frame, FrameInfo,
+    fourcc, Buffer, Chroma, Codec, CodecInfo, Color, Config, Decoder as FrameDecoder, Frame, FrameInfo,
     Plane, Samples,
 };
 use oc_vp8::Picture;
@@ -101,6 +101,11 @@ fn frame_of(picture: Picture) -> Frame {
         height: picture.height as usize,
         bit_depth: 8,
         chroma: Chroma::Yuv420,
+        // The only one it has (RFC 6386, section 9.2).
+        color: Color {
+            matrix: 6,
+            ..Color::default()
+        },
     };
     let planes = [0, 1, 2].map(|plane| (picture.stride(plane), picture.plane_size(plane)));
     let buffer: Arc<dyn Buffer> = Arc::new(Shared(picture));

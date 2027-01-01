@@ -272,7 +272,7 @@ DirectShow half still installs per user without admin.
 
 ## Task 4 — Further codecs
 
-**AAC-LC, WAVE and HEIF still images. Done.** Three new dependency-free crates:
+**AAC-LC, WAVE and HEIF still images. Done.** New dependency-free crates:
 
 * `crates/oc-aac` — AAC-LC decoder (ADTS and `AudioSpecificConfig`), 1024/128
   sample frames, all eleven spectral codebooks, scalefactors, pulse, TNS, PNS,
@@ -283,6 +283,8 @@ DirectShow half still installs per user without admin.
   SBR/parametric stereo, coupling channels, 960-frame AAC, Main/LTP/SSR and
   PCE-defined layouts are rejected by name. The 7.1 order is spec-derived but
   not oracle-verified (FFmpeg's ADTS muxer refuses `channelConfiguration > 7`).
+* `crates/oc-aac-enc` — AAC-LC encoder for sound that changes when a video is
+  saved. TNS would help speech at low rates; it has none so far.
 * `crates/oc-wav` — RIFF/WAVE reader (PCM 8/16/24/32, IEEE float 32/64,
   `WAVE_FORMAT_EXTENSIBLE`) and a canonical 16-bit writer.
 * `crates/oc-mp3` — MPEG-1/2/2.5 Layer III decoder: header and side info, the
@@ -380,7 +382,7 @@ they are there; `ocaudio` puts silence where a packet is damaged, says so and en
 exit code 3. It reads these files packet by packet. `ocaudio` writes a WAVE file of the stream's depth and
 `ocprobe` lists the format; `tests/alac.ps1` is the oracle test. On one thread of an M2
 it takes 57 to 76 % of the time of CoreAudio and 37 to 43 % of FFmpeg's
-(`docs/details.md`). Open: speed on a real x86_64 CPU, the player, and `ocaudio` reading MP3,
+(`docs/details.md`). Open: speed on a real x86_64 CPU, and `ocaudio` reading MP3,
 Ogg, AVI and MPEG-TS packet by packet.
 
 **AVI demuxing. Done.** `crates/oc-avi` is a dependency-free RIFF/AVI
@@ -425,14 +427,20 @@ Ogg/WAVE/Matroska/ocprobe checks. Limit: the encoder side is out of scope;
 floor 0 is rejected by name (the spec notes it was unused by encoders after
 beta 4).
 
-**Android HEIC viewer (`android/`). Scaffold.** A framework-only
-Android app opens `.heic`/`.heif` via VIEW/SEND/SAF intents and shows
-`oc-heif` pixels through the workspace-excluded `oc-heic-jni` crate
-(hand-rolled JNI, packed RGBA, named unsupported-tail errors). The Rust
-core is host-tested and checks for `aarch64-linux-android`; next step
-is building the APK and smoke-testing on a device/ emulator with the
-Android SDK/NDK (exact steps in `android/README.md`) — that build has
-not happened yet, so treat the app as unproven on-device.
+**OC Photos gallery (`android/`, `org.opencodecs.ocphotos`).** A
+framework-only, iPhone-Photos-style gallery: MediaStore library
+(date-grouped grid, Years/Months/All segments, pinch density),
+Library/Albums/Search tabs (Favorites, HEIC/JPEG/PNG smart albums,
+Saved, Screenshots), long-press selection, and a full-screen swipe
+viewer (swipe-down dismiss, tap chrome, info sheet with EXIF,
+favorite/delete/share/save/wallpaper/slideshow). HEIC/HEIF/AVIF
+decode through the workspace-excluded `oc-heic-jni` crate
+(hand-rolled JNI, downscale-capped packed RGBA, named errors),
+JPEG/PNG/WebP/GIF/BMP through `oc-image` and video through `oc-player`.
+Debug and unsigned
+release APKs build locally with the SDK/NDK under `E:\softwares`
+(exact steps in `android/README.md`); on-device/emulator runtime is
+still unproven — that smoke test is the remaining step.
 
 AV1 decodes correctly (`crates/oc-av1`, above, merged and wired into the
 registry) but is still slower than dav1d on one thread. Most of its time goes

@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use oc_av1::{Output, PlaneRef};
 use oc_media::{
-    fourcc, Buffer, Chroma, Codec, CodecInfo, Config, Decoder as FrameDecoder, Frame, FrameInfo,
+    fourcc, Buffer, Chroma, Codec, Color, CodecInfo, Config, Decoder as FrameDecoder, Frame, FrameInfo,
     Plane, Samples,
 };
 
@@ -127,6 +127,12 @@ fn frame_of(output: Output) -> Frame {
         height: output.height(),
         bit_depth: color.bit_depth,
         chroma,
+        color: Color {
+            primaries: color.color_primaries,
+            transfer: color.transfer_characteristics,
+            matrix: color.matrix_coefficients,
+            full_range: color.color_range,
+        },
     };
     let layout = [0, 1, 2].map(|c| {
         let (PlaneRef::Bytes { stride, .. } | PlaneRef::Words { stride, .. }) = output.plane(c);

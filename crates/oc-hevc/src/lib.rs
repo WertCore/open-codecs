@@ -25,8 +25,10 @@ pub mod decoder;
 pub mod error;
 mod frame;
 pub mod intra;
-mod mc;
-mod simd;
+#[doc(hidden)]
+pub mod mc;
+#[doc(hidden)]
+pub mod simd;
 pub mod motion;
 pub mod nal;
 pub mod param;

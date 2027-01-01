@@ -7,7 +7,7 @@ use oc_hevc::decoder::Decoder;
 use oc_hevc::nal::NalHeader;
 use oc_hevc::{DecodedFrame, Stored};
 use oc_media::{
-    fourcc, Buffer, Chroma, Codec, CodecInfo, Config, Decoder as FrameDecoder, Frame, FrameInfo,
+    fourcc, Buffer, Chroma, Codec, Color, CodecInfo, Config, Decoder as FrameDecoder, Frame, FrameInfo,
     Plane, Samples,
 };
 
@@ -135,6 +135,13 @@ fn frame_of(frame: DecodedFrame) -> Frame {
         _ => [left / sub_w, top / sub_h, width.div_ceil(sub_w), height.div_ceil(sub_h)],
     };
     let has_chroma = chroma != Chroma::Monochrome;
+    let ([primaries, transfer, matrix], full_range) = frame.color();
+    let color = Color {
+        primaries,
+        transfer,
+        matrix,
+        full_range,
+    };
     let [mut bit_depth, other] = frame.bit_depths();
     let [y, u, v] = if !has_chroma || bit_depth == other {
         let strides = [0, 1, 2].map(|c| frame.plane_size(c).0);
@@ -158,6 +165,7 @@ fn frame_of(frame: DecodedFrame) -> Frame {
             height,
             bit_depth: bit_depth as u8,
             chroma,
+            color,
         },
         y,
         u: has_chroma.then_some(u),

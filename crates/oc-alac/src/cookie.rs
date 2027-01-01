@@ -15,7 +15,7 @@ pub const MAX_FRAME_LENGTH: u32 = 4096;
 const CONFIG_LEN: usize = 24;
 
 /// What the cookie says about the stream.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Config {
     /// Samples per channel of every packet that does not give a count.
     pub frame_length: u32,

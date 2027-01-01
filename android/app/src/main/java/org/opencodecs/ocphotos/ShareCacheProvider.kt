@@ -1,4 +1,4 @@
-package org.opencodecs.heicviewer
+package org.opencodecs.ocphotos
 
 import android.content.ContentProvider
 import android.content.ContentValues
@@ -11,7 +11,8 @@ import android.provider.OpenableColumns
 import java.io.File
 
 /**
- * Serves the PNG re-encoded for a share (`cache/shared/*.png`) as
+ * Serves files prepared for a share (originals or re-encoded images
+ * under `cache/shared` with a .png/.jpg/.mp4/.mov/... name) as
  * `content://<applicationId>.sharecache/<name>` URIs.
  *
  * This is a deliberately minimal, framework-only equivalent of
@@ -31,9 +32,24 @@ class ShareCacheProvider : ContentProvider() {
         selection: String?,
         selectionArgs: Array<out String>?,
         sortOrder: String?,
-    ): Cursor = MatrixCursor(arrayOf(OpenableColumns.DISPLAY_NAME))
+    ): Cursor {
+        val name = uri.lastPathSegment ?: ""
+        val columns = projection?.toList() ?: listOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE)
+        val cursor = MatrixCursor(columns.toTypedArray())
+        val file = context?.let { resolve(it, uri) }
+        val row = columns.map { column ->
+            when (column) {
+                OpenableColumns.DISPLAY_NAME -> name
+                OpenableColumns.SIZE -> file?.length() ?: 0L
+                else -> null
+            }
+        }
+        cursor.addRow(row)
+        return cursor
+    }
 
-    override fun getType(uri: Uri): String? = "image/png"
+    override fun getType(uri: Uri): String? =
+        mimeForExtension(uri.lastPathSegment?.substringAfterLast('.', "")?.lowercase() ?: "")
 
     override fun insert(uri: Uri, values: ContentValues?): Uri? =
         throw UnsupportedOperationException("Share cache is read-only")
@@ -74,6 +90,24 @@ class ShareCacheProvider : ContentProvider() {
             File(context.cacheDir, "shared").apply { mkdirs() }
 
         fun authority(context: Context): String = "${context.packageName}.sharecache"
+
+        /** MIME type for a lowercase file extension (no dot). */
+        fun mimeForExtension(extension: String): String =
+            when (extension.lowercase()) {
+                "jpg", "jpeg" -> "image/jpeg"
+                "png" -> "image/png"
+                "webp" -> "image/webp"
+                "gif" -> "image/gif"
+                "heic" -> "image/heic"
+                "heif" -> "image/heif"
+                "avif" -> "image/avif"
+                "mp4", "m4v" -> "video/mp4"
+                "mov" -> "video/quicktime"
+                "mkv" -> "video/x-matroska"
+                "webm" -> "video/webm"
+                "3gp" -> "video/3gpp"
+                else -> "application/octet-stream"
+            }
 
         /** Builds the shareable content URI for a file in [sharedDir]. */
         fun uriFor(context: Context, file: File): Uri =
