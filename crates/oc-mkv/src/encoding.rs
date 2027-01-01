@@ -26,8 +26,65 @@ const MAX_ENCODINGS: usize = 8;
 /// The most that one frame becomes: a picture of 4096x4096 with 32 bits.
 const MAX_FRAME: u64 = 64 << 20;
 /// The same for a `CodecPrivate`, and for those of a file together.
-const MAX_PRIVATE: usize = 16 << 20;
-pub(super) const MAX_PRIVATES: usize = 64 << 20;
+const MAX_PRIVATE: u64 = 16 << 20;
+pub(super) const MAX_PRIVATES: Budget = Budget::new(64 << 20);
+
+/// What unpacking may still cost, in bytes that are written. Every encoding of a
+/// frame writes all of it again, and one that fails has cost what it wrote until
+/// then, or what it read.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Budget {
+    work: u64,
+    /// A frame was longer than any can be.
+    exceeded: bool,
+}
+
+impl Budget {
+    const fn new(work: u64) -> Budget {
+        Budget {
+            work,
+            exceeded: false,
+        }
+    }
+
+    /// For the frames of a file of `length` bytes. Video and sound that were
+    /// compressed again become little more than they were; the gigabyte is for
+    /// short files of plain samples.
+    fn of_frames(length: u64) -> Budget {
+        Budget::new(length.saturating_mul(16).saturating_add(1 << 30))
+    }
+
+    /// Undoes encodings one after the other, each with `most` bytes at most.
+    fn undo<'a>(
+        &mut self,
+        encodings: &[Encoding],
+        stored: Cow<'a, [u8]>,
+        most: u64,
+    ) -> Result<Cow<'a, [u8]>> {
+        let mut data = stored;
+        for encoding in encodings {
+            if self.work == 0 {
+                return Err(Error::Encoding(TOO_LONG));
+            }
+            let limit = most.min(self.work);
+            let (read, result) = (data.len(), encoding.undo(data, limit));
+            let (cost, result) = match result {
+                Ok(data) if data.len() as u64 > limit => (limit, Err(Error::Encoding(TOO_LONG))),
+                Ok(data) => (data.len() as u64, Ok(data)),
+                Err(failed) => (
+                    failed.made.max(read) as u64,
+                    Err(Error::Encoding(failed.reason)),
+                ),
+            };
+            self.exceeded |= result.is_err() && cost >= most;
+            self.work = self.work.saturating_sub(cost);
+            data = result?;
+        }
+        Ok(data)
+    }
+}
+
+const TOO_LONG: &str = "compressed data is longer than it can be";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Encoding {
@@ -37,18 +94,12 @@ enum Encoding {
 }
 
 impl Encoding {
-    fn undo<'a>(&self, data: Cow<'a, [u8]>, limit: u64) -> Result<Cow<'a, [u8]>> {
-        const TOO_LONG: Error = Error::Encoding("a frame is longer than it can be");
+    fn undo<'a>(&self, data: Cow<'a, [u8]>, limit: u64) -> oc_inflate::Result<Cow<'a, [u8]>> {
         match self {
-            Encoding::Stripped(start) if start.is_empty() => Ok(data),
-            Encoding::Stripped(start) if (start.len() + data.len()) as u64 <= limit => {
-                Ok([start, &data[..]].concat().into())
-            }
-            Encoding::Stripped(_) => Err(TOO_LONG),
+            Encoding::Stripped(start) => Ok([start, &data[..]].concat().into()),
             Encoding::Zlib => {
                 let limit = usize::try_from(limit).unwrap_or(usize::MAX);
-                let (data, _) = oc_inflate::zlib(&data, limit).map_err(Error::Encoding)?;
-                Ok(data.into())
+                oc_inflate::zlib(&data, limit).map(|(data, _)| data.into())
             }
         }
     }
@@ -72,27 +123,21 @@ impl Encodings {
         self.problem.as_ref()
     }
 
-    /// The frame that was written as `stored`, which takes away from the `left`
-    /// bytes that frames of the file may still become.
-    fn undo<'a>(&self, stored: &'a [u8], left: &mut u64) -> Result<Cow<'a, [u8]>> {
-        if let Some(problem) = &self.problem {
-            return Err(problem.clone());
+    /// The frame that was written as `stored`.
+    fn undo<'a>(&self, stored: &'a [u8], budget: &mut Budget) -> Result<Cow<'a, [u8]>> {
+        match &self.problem {
+            Some(problem) => Err(problem.clone()),
+            None => budget.undo(&self.frames, Cow::Borrowed(stored), MAX_FRAME),
         }
-        let mut data = Cow::Borrowed(stored);
-        for encoding in &self.frames {
-            data = encoding.undo(data, MAX_FRAME.min(*left))?;
-            *left -= data.len() as u64;
-        }
-        Ok(data)
     }
 
     /// Reads the element, and brings the `CodecPrivate` of the track back to what
-    /// it was. All of a file may become `room` bytes.
+    /// it was.
     pub(super) fn parse<'a>(
         data: &'a [u8],
         element: &Elem,
         private: &mut Cow<'a, [u8]>,
-        room: &mut usize,
+        budget: &mut Budget,
     ) -> Result<Encodings> {
         let mut all = Vec::new();
         let mut pos = skip_crc(data, element.start, element.end)?;
@@ -124,12 +169,9 @@ impl Encodings {
                 }
             };
             if one.scope & PRIVATE != 0 && !private.is_empty() && encodings.problem.is_none() {
-                let limit = MAX_PRIVATE.min(*room) as u64;
-                match encoding.undo(std::mem::take(private), limit) {
-                    Ok(data) => {
-                        *room -= data.len().min(*room);
-                        *private = data;
-                    }
+                let stored = std::mem::take(private);
+                match budget.undo(std::slice::from_ref(&encoding), stored, MAX_PRIVATE) {
+                    Ok(data) => *private = data,
                     Err(problem) => encodings.problem = Some(problem),
                 }
             }
@@ -194,6 +236,7 @@ impl Described {
             (0, 0, _) => Ok(Some(Encoding::Zlib)),
             (0, 1, _) => Err("a track compressed with bzlib"),
             (0, 2, _) => Err("a track compressed with lzo1x"),
+            (0, 3, _) if settings.is_empty() => Ok(None),
             (0, 3, _) => Ok(Some(Encoding::Stripped(settings.to_vec()))),
             (0, ..) => Err("a track with an unknown compression"),
             // Only signed, maybe.
@@ -210,18 +253,11 @@ impl Described {
     }
 }
 
-/// What the frames of a file of `length` bytes may become in all. Video and sound
-/// that were compressed again become little more than they were; the gigabyte is
-/// for short files of plain samples.
-pub(super) fn most(length: u64) -> u64 {
-    length.saturating_mul(64).saturating_add(1 << 30)
-}
-
 /// Gives the frames of a track as they were before they were written.
 #[derive(Clone, Debug)]
 pub struct FrameDecoder {
     encodings: Encodings,
-    left: u64,
+    budget: Budget,
 }
 
 impl FrameDecoder {
@@ -230,13 +266,16 @@ impl FrameDecoder {
         if let Some(problem) = encodings.problem() {
             return Err(problem.clone());
         }
-        let (encodings, left) = (encodings.clone(), most(length));
-        Ok(FrameDecoder { encodings, left })
+        let (encodings, budget) = (encodings.clone(), Budget::of_frames(length));
+        Ok(FrameDecoder { encodings, budget })
     }
 
     /// The frame that is in the file as `stored`. Only what changes is copied.
     pub fn decode<'a>(&mut self, stored: &'a [u8]) -> Result<Cow<'a, [u8]>> {
-        self.encodings.undo(stored, &mut self.left)
+        if self.budget.exceeded {
+            return Err(Error::Encoding(TOO_LONG));
+        }
+        self.encodings.undo(stored, &mut self.budget)
     }
 }
 
@@ -244,7 +283,7 @@ impl FrameDecoder {
 /// again. Each counts only once.
 #[derive(Debug)]
 pub(super) struct FrameDecoders {
-    left: u64,
+    budget: Budget,
     /// Up to where the frames of each track have been counted.
     counted: Vec<u64>,
 }
@@ -252,7 +291,7 @@ pub(super) struct FrameDecoders {
 impl FrameDecoders {
     pub fn new(tracks: usize, length: u64) -> FrameDecoders {
         FrameDecoders {
-            left: most(length),
+            budget: Budget::of_frames(length),
             counted: vec![0; tracks],
         }
     }
@@ -267,15 +306,23 @@ impl FrameDecoders {
         if track.encodings.is_plain() {
             return Ok(stored);
         }
-        let mut again = MAX_FRAME * MAX_ENCODINGS as u64;
+        const ENDED: u64 = u64::MAX;
+        let mut again = Budget::new(MAX_FRAME * MAX_ENCODINGS as u64);
         let counted = &mut self.counted[index];
-        let left = if offset >= *counted {
-            &mut self.left
+        if *counted == ENDED {
+            return Err(Error::Encoding(TOO_LONG));
+        }
+        let budget = if offset >= *counted {
+            &mut self.budget
         } else {
             &mut again
         };
         *counted = offset.saturating_add(1).max(*counted);
-        Ok(track.encodings.undo(&stored, left)?.into_owned())
+        let frame = track.encodings.undo(&stored, budget);
+        if std::mem::take(&mut budget.exceeded) {
+            *counted = ENDED;
+        }
+        frame.map(Cow::into_owned)
     }
 }
 
@@ -438,12 +485,17 @@ mod tests {
         assert_eq!(frames[8..], vec![Ok(b"frame".to_vec()); 2]);
     }
 
-    #[test]
-    fn frames_do_not_grow_without_an_end() {
-        // 300 MB of zeros, from a table of codes on.
+    /// 300 MB of zeros, from a table of codes on.
+    fn zeros() -> Vec<u8> {
         let mut zeros = vec![0x78, 0xda, 0xec, 0xc1, 1, 1, 0, 0, 0, 0x80, 0x90, 0xfe];
         zeros.extend([0xaf, 0xee, 0x08, 0x0a]);
         zeros.resize(300_000, 0);
+        zeros
+    }
+
+    #[test]
+    fn frames_do_not_grow_without_an_end() {
+        let zeros = zeros();
         let (private, frames) = read(&file(&[
             (encoding(0, 1, 0, b""), b"", &zeros),
             (encoding(0, 2, 0, b""), &zeros, b"frame"),
@@ -453,29 +505,93 @@ mod tests {
             .iter()
             .all(|frame| frame.as_ref().unwrap_err().contains("longer")));
 
-        // All frames together, however often one of them is read.
-        let encodings = Encodings {
-            frames: vec![Encoding::Stripped(vec![0; 100])],
-            problem: None,
+        // One that is longer than any ends its track, but not the others.
+        let packed = || (encoding(0, 1, 0, b""), &b""[..], &b""[..]);
+        let data = file(&[packed(), packed()]);
+        let movie = Movie::open(&data).unwrap();
+        let mut decoder = movie.frame_decoder(0).unwrap();
+        let good = zlib(b"frame");
+        assert!(decoder.decode(&good).is_ok() && decoder.decode(&zeros).is_err());
+        let left = decoder.budget.work;
+        assert!(decoder.decode(&zeros).is_err() && decoder.decode(&good).is_err());
+        assert_eq!(decoder.budget.work, left);
+        let mut decoders = FrameDecoders::new(2, 1000);
+        let mut read = |track: usize, offset, frame: &[u8]| {
+            let frame = decoders.decode(&movie.tracks[track], track, offset, frame.to_vec());
+            frame.is_ok()
         };
-        let mut decoder = FrameDecoder {
-            encodings: encodings.clone(),
-            left: 250,
-        };
-        let sizes = [(); 3].map(|()| decoder.decode(b"frame").map(|frame| frame.len()).ok());
-        assert_eq!(sizes, [Some(105), Some(105), None]);
+        assert!(read(0, 1, &good) && !read(0, 2, &zeros) && !read(0, 3, &good));
+        assert!(!read(0, 1, &good) && read(1, 4, &good));
+
+        // Each frame counts once, however often it is read.
         let data = file(&[(encoding(0, 1, 3, &[0; 100]), b"", b"frame")]);
         let movie = Movie::open(&data).unwrap();
         let mut decoders = FrameDecoders {
-            left: 250,
+            budget: Budget::new(250),
             counted: vec![0],
         };
         let mut read = |offset| {
-            decoders
-                .decode(&movie.tracks[0], 0, offset, b"frame".to_vec())
-                .is_ok()
+            let frame = decoders.decode(&movie.tracks[0], 0, offset, b"frame".to_vec());
+            frame.is_ok()
         };
         assert!([10, 10, 20, 10, 20].map(&mut read).iter().all(|&good| good));
         assert!(!read(30) && read(10));
+    }
+
+    #[test]
+    fn all_work_counts_whether_it_succeeds_or_not() {
+        let undo = |budget: &mut Budget, encodings: &[Encoding], stored: &[u8], most| {
+            let frame = budget.undo(encodings, Cow::Borrowed(stored), most);
+            frame.map(|frame| frame.len())
+        };
+        // Both encodings write, and the second of an exhausted budget cannot.
+        let both = [Encoding::Zlib, Encoding::Stripped(Vec::new())];
+        let frame = zlib(&[7; 100]);
+        let mut budget = Budget::new(300);
+        assert_eq!(undo(&mut budget, &both, &frame, MAX_FRAME), Ok(100));
+        assert_eq!(budget.work, 100);
+        assert!(undo(&mut budget, &both, &frame, MAX_FRAME).is_err());
+        assert_eq!(budget.work, 0);
+        assert!(undo(&mut budget, &both, &frame, MAX_FRAME).is_err());
+        assert_eq!(budget.work, 0);
+        let mut budget = Budget::new(250);
+        assert!(undo(&mut budget, &both, &frame, MAX_FRAME).is_ok());
+        assert!(undo(&mut budget, &both, &frame, MAX_FRAME).is_err());
+        assert_eq!(budget.work, 0);
+
+        // 1000 frames that go on after the limit write no more than ten such.
+        let zeros = zeros();
+        let most = 1 << 20;
+        let mut budget = Budget::new(10 * most);
+        let mut tried = 0;
+        for _ in 0..1000 {
+            tried += u32::from(budget.work > 0);
+            assert!(undo(&mut budget, &[Encoding::Zlib], &zeros, most).is_err());
+        }
+        assert!(tried <= 10 && budget.work == 0, "{tried}");
+
+        // One that is damaged costs what it has written, and the others play.
+        let mut budget = Budget::new(100_000);
+        for _ in 0..100 {
+            assert!(undo(&mut budget, &[Encoding::Zlib], &frame[..60], MAX_FRAME).is_err());
+        }
+        assert_eq!(
+            undo(&mut budget, &[Encoding::Zlib], &frame, MAX_FRAME),
+            Ok(100)
+        );
+    }
+
+    #[test]
+    fn many_private_parts_that_are_too_long_take_no_longer() {
+        let zeros = zeros();
+        let track = || (encoding(0, 2, 0, b""), &zeros[..], &b"frame"[..]);
+        let tracks: Vec<_> = (0..100).map(|_| track()).collect();
+        let data = file(&tracks);
+        let movie = Movie::open(&data).unwrap();
+        assert_eq!(movie.private_budget.work, 0);
+        assert!(movie
+            .tracks
+            .iter()
+            .all(|track| track.encodings.problem().is_some()));
     }
 }

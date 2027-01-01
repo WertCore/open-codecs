@@ -1,18 +1,21 @@
 //! The raw video file that the decoder tools write.
 
-use std::fs::File;
 use std::io::Write;
+use std::path::Path;
 
 use oc_media::{Frame, FrameInfo};
 
+use crate::new_file::NewFile;
+
 /// Where frames go: to a file, if there is one, and into the count. Each is
 /// written as it comes, so that only one is held, however long the video is.
-/// If decoding fails, the ones before that remain.
+/// If decoding fails, the ones before that remain, unless there was a file already:
+/// then that remains.
 pub struct Output {
     path: Option<String>,
     /// Open from the first frame on, so that a stream which cannot be decoded
     /// at all leaves no file.
-    file: Option<File>,
+    file: Option<NewFile>,
     /// The samples of one frame.
     samples: Vec<u8>,
     first: Option<FrameInfo>,
@@ -39,17 +42,21 @@ impl Output {
         self.frames >= self.limit
     }
 
-    /// An error if frames were wanted and there is none.
-    pub fn finish(&self) -> Result<(), String> {
-        match self.frames {
-            0 if self.limit > 0 => Err("no picture could be decoded".into()),
+    /// Gives the file its name. An error if frames were wanted and there is none.
+    pub fn finish(&mut self) -> Result<(), String> {
+        if self.frames == 0 && self.limit > 0 {
+            return Err("no picture could be decoded".into());
+        }
+        match (self.file.take(), &self.path) {
+            (Some(file), Some(path)) => file.finish().map_err(|error| format!("{path}: {error}")),
             _ => Ok(()),
         }
     }
 
     fn open(&mut self) -> Result<(), String> {
         if let (Some(path), None) = (&self.path, &self.file) {
-            self.file = Some(File::create(path).map_err(|error| format!("{path}: {error}"))?);
+            let file = NewFile::create(Path::new(path));
+            self.file = Some(file.map_err(|error| format!("{path}: {error}"))?.keep_part());
         }
         Ok(())
     }

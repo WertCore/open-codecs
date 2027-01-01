@@ -11,13 +11,16 @@
 //! contributes nothing; the output file is created only when
 //! the first frame decodes successfully. If a later frame fails,
 //! the file contains the successfully decoded earlier frames and
-//! the exit code is nonzero. Frames using unimplemented
+//! the exit code is nonzero; a file that was there before stays. Frames using unimplemented
 //! features fail by name.
 
 use std::env;
 use std::fs;
 use std::io::Write;
+use std::path::Path;
 use std::process::ExitCode;
+
+use oc_cli::new_file::{self, NewFile};
 
 fn usage() -> ExitCode {
     eprintln!("usage: ocproresdecode <input.mov|input.raw> <output.yuv> [--frames N]");
@@ -56,7 +59,7 @@ fn handle_frame(
     index: usize,
     sample: &[u8],
     out_path: &str,
-    out: &mut Option<fs::File>,
+    out: &mut Option<NewFile>,
     clamp: Option<(i64, i64)>,
 ) -> Result<usize, String> {
     let header = oc_prores::parse_frame(sample)
@@ -70,8 +73,9 @@ fn handle_frame(
     .map_err(|e| format!("frame {index}: {e}"))?;
     if out.is_none() {
         *out = Some(
-            fs::File::create(out_path)
-                .map_err(|e| format!("{}: {e}", out_path))?,
+            NewFile::create(Path::new(out_path))
+                .map_err(|e| format!("{}: {e}", out_path))?
+                .keep_part(),
         );
     }
     let file = out.as_mut().unwrap();
@@ -124,7 +128,10 @@ fn main() -> ExitCode {
             &data[4..8],
             b"ftyp" | b"free" | b"wide" | b"skip" | b"mdat" | b"moov"
         );
-    let mut out_file: Option<fs::File> = None;
+    if let Err(error) = new_file::check_paths(&args[0], &args[1]) {
+        return fail(format!("{}: {error}", args[0]));
+    }
+    let mut out_file: Option<NewFile> = None;
     let result: Result<(), String> = (|| {
         if is_container {
             let movie = oc_mp4::open(&args[0])
@@ -195,6 +202,10 @@ fn main() -> ExitCode {
         }
     })();
 
+    let result = result.and_then(|()| match out_file.take() {
+        Some(file) => file.finish().map_err(|e| format!("{}: {e}", args[1])),
+        None => Ok(()),
+    });
     let _ = std::io::stdout().flush();
     match result {
         Ok(()) => ExitCode::SUCCESS,

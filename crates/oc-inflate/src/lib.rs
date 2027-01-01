@@ -5,24 +5,35 @@
 //! A few bytes can expand to a thousand times as many, so the caller has to say
 //! how much the data can be at most.
 
-pub type Result<T> = std::result::Result<T, &'static str>;
+pub type Result<T> = std::result::Result<T, Failed>;
+
+/// Why a stream could not be decompressed, and how much had come out until then,
+/// for who limits the work of many streams.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Failed {
+    pub reason: &'static str,
+    pub made: usize,
+}
 
 /// No caller gets more than this, whatever limit it gives.
 pub const MOST: usize = 1 << 30;
 
 const TOO_LONG: &str = "compressed data is longer than it can be";
 
-fn err<T>(message: &'static str) -> Result<T> {
-    Err(message)
+type Step<T> = std::result::Result<T, &'static str>;
+
+fn err<T>(reason: &'static str) -> Step<T> {
+    Err(reason)
 }
 
 /// Decompresses a zlib stream (RFC 1950) of at most `limit` bytes. Returns them
 /// and how much of `data` the stream took. The checksum is not compared.
 pub fn zlib(data: &[u8], limit: usize) -> Result<(Vec<u8>, usize)> {
-    if data.len() < 2 {
-        return err("truncated zlib stream");
-    }
-    let (out, used) = inflate(&data[2..], limit)?;
+    let Some(body) = data.get(2..) else {
+        let reason = "truncated zlib stream";
+        return Err(Failed { reason, made: 0 });
+    };
+    let (out, used) = inflate(body, limit)?;
     // 2-byte zlib header + 4-byte Adler-32 trailer.
     Ok((out, used + 2 + 4))
 }
@@ -30,13 +41,23 @@ pub fn zlib(data: &[u8], limit: usize) -> Result<(Vec<u8>, usize)> {
 /// Decompresses a DEFLATE stream (RFC 1951) of at most `limit` bytes. Returns
 /// them and how much of `data` the stream took.
 pub fn inflate(data: &[u8], limit: usize) -> Result<(Vec<u8>, usize)> {
-    let limit = limit.min(MOST);
+    let mut out = Vec::new();
+    match inflate_to(data, limit.min(MOST), &mut out) {
+        Ok(used) => Ok((out, used)),
+        Err(reason) => Err(Failed {
+            reason,
+            made: out.len(),
+        }),
+    }
+}
+
+fn inflate_to(data: &[u8], limit: usize, out: &mut Vec<u8>) -> Step<usize> {
     struct Bits<'a> {
         data: &'a [u8],
         pos: usize,
     }
     impl Bits<'_> {
-        fn bit(&mut self) -> Result<u32> {
+        fn bit(&mut self) -> Step<u32> {
             if self.pos >= self.data.len() * 8 {
                 return err("deflate stream ends unexpectedly");
             }
@@ -44,7 +65,7 @@ pub fn inflate(data: &[u8], limit: usize) -> Result<(Vec<u8>, usize)> {
             self.pos += 1;
             Ok(b as u32)
         }
-        fn bits(&mut self, n: u32) -> Result<u32> {
+        fn bits(&mut self, n: u32) -> Step<u32> {
             let mut v = 0u32;
             for i in 0..n {
                 v |= self.bit()? << i;
@@ -84,7 +105,7 @@ pub fn inflate(data: &[u8], limit: usize) -> Result<(Vec<u8>, usize)> {
             Huffman { counts, symbols }
         }
 
-        fn decode(&self, br: &mut Bits<'_>) -> Result<u16> {
+        fn decode(&self, br: &mut Bits<'_>) -> Step<u16> {
             let mut code: i32 = 0;
             let mut first: i32 = 0;
             let mut index: i32 = 0;
@@ -119,7 +140,6 @@ pub fn inflate(data: &[u8], limit: usize) -> Result<(Vec<u8>, usize)> {
     ];
 
     let mut br = Bits { data, pos: 0 };
-    let mut out: Vec<u8> = Vec::new();
     loop {
         let bfinal = br.bits(1)?;
         let btype = br.bits(2)?;
@@ -246,7 +266,7 @@ pub fn inflate(data: &[u8], limit: usize) -> Result<(Vec<u8>, usize)> {
     if out.len() > limit {
         return err(TOO_LONG);
     }
-    Ok((out, br.pos.div_ceil(8)))
+    Ok(br.pos.div_ceil(8))
 }
 
 #[cfg(test)]
@@ -269,7 +289,8 @@ mod tests {
             0x3e, 0x40, 0x01, 0x00, 0x00, 0x00, 0x6f, 0x03,
         ];
         assert_eq!(inflate(&copies, 4000), Ok((vec![b'a'; 4000], copies.len())));
-        assert!(inflate(&copies, 3999).is_err());
+        let failed = inflate(&copies, 3999).unwrap_err();
+        assert!((3999..4300).contains(&failed.made), "{failed:?}");
         assert_eq!(zlib(&TEXT, 27), Ok((b"abc".repeat(9), TEXT.len())));
     }
 

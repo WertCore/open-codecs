@@ -535,7 +535,11 @@ A packet that cannot be decoded becomes silence of its length, and of a file tha
 off the packets that are there are decoded. Both are reported. The exit code is 0 if
 everything was there and decoded, 3 if there is a file but something was missing or
 damaged, 1 if there is no file, and 2 for wrong arguments. If a track has packets and no
-sound comes out of them, that is an error, and so it is for pictures in the video tools. A file with more damaged
+sound comes out of them, that is an error, and so it is for pictures in the video tools.
+
+All tools write beside the output and give it its name when it is whole, so a run that
+fails leaves a file that was there before as it was. The video tools keep the pictures
+before an error if there was no such file. An output that is the input is refused. A file with more damaged
 packets than good ones and 100 is an error, so that a small file cannot be made of silence
 of any length.
 
@@ -1056,7 +1060,7 @@ Features that currently return `Unsupported` rather than decoding wrongly:
   file has at most 10,000,000 packets. None of the files tried here comes near
 * Matroska: tracks that are encrypted or packed with bzlib or lzo1x are an error by name;
   the other tracks of such a file play. RFC 9559 advises against the latter two. A
-  frame can unpack to 64 MB, and those of a file to 1 GB and 64 times its length
+  frame can unpack to 64 MB, and those of a file to 1 GB and 16 times its length
 * `ocaudio` reads the whole file of MP3, Ogg, AVI and MPEG-TS
 * VP8 (`oc-vp8`): reserved bitstream versions 4–7, experimental bitstreams
   (`experimental` flag set) and coded frames over 2^26 samples are rejected by

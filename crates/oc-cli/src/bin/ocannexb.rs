@@ -5,6 +5,9 @@
 
 use std::fs::File;
 use std::io::Write;
+use std::path::Path;
+
+use oc_cli::new_file::{check_paths, NewFile};
 
 fn usage() -> ! {
     eprintln!("usage: ocannexb <input.mp4> <output.hevc>");
@@ -15,6 +18,10 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() != 3 {
         usage();
+    }
+    if let Err(e) = check_paths(&args[1], &args[2]) {
+        eprintln!("{}: {}", args[1], e);
+        std::process::exit(1);
     }
     let movie = match oc_mp4::open(&args[1]) {
         Ok(m) => m,
@@ -43,7 +50,7 @@ fn main() {
         std::process::exit(1);
     }
     let mut file = File::open(&args[1]).expect("open failed");
-    let mut out = std::io::BufWriter::new(File::create(&args[2]).expect("create failed"));
+    let mut out = NewFile::create(Path::new(&args[2])).expect("create failed");
 
     // Parameter sets first, the same order the MP4 sample entry lists them.
     if let Some(hvcc) = &entry.hvc_c {
@@ -63,6 +70,6 @@ fn main() {
         }
         samples += 1;
     }
-    out.flush().unwrap();
+    out.finish().unwrap();
     eprintln!("wrote {} samples to {}", samples, args[2]);
 }

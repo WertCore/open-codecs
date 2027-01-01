@@ -2353,8 +2353,8 @@ fn decompress_entities(raw: &[u8], cmp: &CmpConfig, limit: usize) -> Result<Vec<
     while pos < raw.len() {
         let left = limit - out.len();
         let (data, used) = match ct {
-            b"zlib" => oc_inflate::zlib(&raw[pos..], left).or_else(err)?,
-            b"defl" => oc_inflate::inflate(&raw[pos..], left).or_else(err)?,
+            b"zlib" => oc_inflate::zlib(&raw[pos..], left).or_else(|failed| err(failed.reason))?,
+            b"defl" => oc_inflate::inflate(&raw[pos..], left).or_else(|failed| err(failed.reason))?,
             b"brot" => brotli::decompress_at_most(&raw[pos..], left)?,
             other => {
                 return err(format!(
