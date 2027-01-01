@@ -3,7 +3,8 @@
 //! libjpeg-turbo 3.2.1 from a picture that [`source`] gives. jpegtran codes
 //! the same coefficients in another way, so that all of its frames have the
 //! samples of `baseline.jpg`; and lossless frames have those of the source,
-//! like the two of JPEG-LS, which FFmpeg 9.1 wrote.
+//! like the two of JPEG-LS, which FFmpeg 9.1 wrote, and the two of SOF11, which
+//! are from the encoder in the tests of `src/lossless.rs`.
 
 mod support;
 
@@ -34,7 +35,7 @@ const WITH_THE_COEFFICIENTS_OF_BASELINE: [(&str, Process, bool); 6] = [
     ("arithmetic_progressive_restart", Process::Progressive, true),
 ];
 
-const LOSSLESS: [(&str, u8, u32); 7] = [
+const LOSSLESS: [(&str, u8, u32); 9] = [
     ("lossless_1_8", 8, 0),
     ("lossless_2_16", 16, 0),
     ("lossless_3_2", 2, 0),
@@ -42,6 +43,8 @@ const LOSSLESS: [(&str, u8, u32); 7] = [
     ("lossless_5_5", 5, 0),
     ("lossless_6_10", 10, 0),
     ("lossless_7_8", 8, 2),
+    ("lossless_arithmetic_8", 8, 0),
+    ("lossless_arithmetic_16", 16, 0),
 ];
 
 #[test]

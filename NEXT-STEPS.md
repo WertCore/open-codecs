@@ -436,8 +436,8 @@ frames up to the damage and on from the next restart marker. It passes all
 compliance streams of T.83 and T.87; those have none for the hierarchical mode,
 which only encoders of our own check (`docs/details.md`). It is wired into
 `oc-codecs` (an `mjpeg` feature the Media Foundation and DirectShow crates
-forward), `ocmjpegdecode` (stills, `.mjpeg` streams, AVI, Matroska, MP4/MOV)
-and `ocprobe`. The inverse DCT is the rounded sum of A.3.3 with exact ties,
+forward), `ocmjpegdecode` (stills, `.mjpeg` streams, AVI, Matroska, MP4/MOV, to
+`.yuv`, `.ppm`, `.pgm` or the planes as they are coded) and `ocprobe`. The inverse DCT is the rounded sum of A.3.3 with exact ties,
 which no oracle is bit-exact with: every sample is within one of FFmpeg and
 libjpeg-turbo, and `examples/mjpeg_exact` finds none off the written sum. It
 has vector code for NEON and AVX2.

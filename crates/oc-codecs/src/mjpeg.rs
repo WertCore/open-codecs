@@ -75,29 +75,38 @@ impl Codec for Mjpeg {
 }
 
 /// How frames reach the decoder: on the calling thread, or one per worker.
-enum Handoff {
+enum Handoff<T> {
     Inline,
     Threaded {
         workers: Workers<oc_mjpeg::Decoder>,
         /// One receiver per frame handed out, the oldest first.
-        in_flight: VecDeque<Receiver<Result<Shown, String>>>,
+        in_flight: VecDeque<Receiver<Result<Shown<T>, String>>>,
     },
 }
 
 /// The decoder behind [`MJPEG`], for who knows more of the stream than a unit
-/// says, or wants damaged pictures.
-pub struct MjpegDecoder {
+/// says, or wants damaged pictures, or something else than frames.
+pub struct MjpegDecoder<T = Frame> {
     /// Reads the headers of every frame, in stream order.
     state: oc_mjpeg::Decoder,
     container: Container,
-    handoff: Handoff,
+    /// What becomes of a picture, on the thread that decoded it.
+    make: fn(oc_mjpeg::Picture) -> Result<T, String>,
+    handoff: Handoff<T>,
 }
 
 /// A frame, and what is wrong with it if it is damaged.
-pub type Shown = (Frame, Option<String>);
+pub type Shown<T = Frame> = (T, Option<String>);
 
 impl MjpegDecoder {
     pub fn new(threads: usize) -> MjpegDecoder {
+        MjpegDecoder::with(threads, frame_of)
+    }
+}
+
+impl<T: Send + 'static> MjpegDecoder<T> {
+    /// A decoder that hands out what `make` makes of the pictures.
+    pub fn with(threads: usize, make: fn(oc_mjpeg::Picture) -> Result<T, String>) -> MjpegDecoder<T> {
         let handoff = if threads > 1 {
             Handoff::Threaded {
                 workers: Workers::new(threads),
@@ -109,6 +118,7 @@ impl MjpegDecoder {
         MjpegDecoder {
             state: oc_mjpeg::Decoder::new(),
             container: Container::default(),
+            make,
             handoff,
         }
     }
@@ -125,7 +135,7 @@ impl MjpegDecoder {
     }
 
     /// [`FrameDecoder::decode`], with what is wrong with the frame.
-    pub fn decode_shown(&mut self, unit: &[u8]) -> Result<Option<Shown>, String> {
+    pub fn decode_shown(&mut self, unit: &[u8]) -> Result<Option<Shown<T>>, String> {
         let converted = match oc_mjpeg::is_motion_jpeg_b(unit) {
             true => oc_mjpeg::from_motion_jpeg_b(unit).map(Some),
             false => Ok(None),
@@ -140,9 +150,9 @@ impl MjpegDecoder {
             Ok(Some(prepared)) => Ok(prepared),
             Err(error) => Err(error.to_string()),
         };
-        let container = self.container;
+        let (container, make) = (self.container, self.make);
         match &mut self.handoff {
-            Handoff::Inline => prepared.and_then(|mut decoder| decode(&mut decoder, unit, &container)).map(Some),
+            Handoff::Inline => prepared.and_then(|mut decoder| decode(&mut decoder, unit, &container, make)).map(Some),
             Handoff::Threaded { workers, in_flight } => {
                 let (send, receive) = mpsc::channel();
                 match prepared {
@@ -150,7 +160,7 @@ impl MjpegDecoder {
                         let data = unit.to_vec();
                         workers.run(move |decoder| {
                             *decoder = prepared;
-                            let _ = send.send(decode(decoder, &data, &container));
+                            let _ = send.send(decode(decoder, &data, &container, make));
                         });
                     }
                     // Comes out in its turn, like any other.
@@ -169,7 +179,7 @@ impl MjpegDecoder {
     }
 
     /// [`FrameDecoder::flush`], with what is wrong with each frame.
-    pub fn flush_shown(&mut self) -> Vec<Result<Shown, String>> {
+    pub fn flush_shown(&mut self) -> Vec<Result<Shown<T>, String>> {
         let mut frames = Vec::new();
         while matches!(&self.handoff, Handoff::Threaded { in_flight, .. } if !in_flight.is_empty()) {
             frames.extend(self.take_oldest().transpose());
@@ -178,7 +188,7 @@ impl MjpegDecoder {
     }
 
     /// Waits for the oldest frame handed out and takes its result.
-    fn take_oldest(&mut self) -> Result<Option<Shown>, String> {
+    fn take_oldest(&mut self) -> Result<Option<Shown<T>>, String> {
         let Handoff::Threaded { in_flight, .. } = &mut self.handoff else {
             return Ok(None);
         };
@@ -204,16 +214,21 @@ impl FrameDecoder for MjpegDecoder {
     }
 }
 
-fn decode(decoder: &mut oc_mjpeg::Decoder, unit: &[u8], container: &Container) -> Result<Shown, String> {
+fn decode<T>(
+    decoder: &mut oc_mjpeg::Decoder,
+    unit: &[u8],
+    container: &Container,
+    make: fn(oc_mjpeg::Picture) -> Result<T, String>,
+) -> Result<Shown<T>, String> {
     let picture = decoder.decode_sample(unit, container).map_err(|error| error.to_string())?;
     let mut picture = picture.ok_or("no MJPEG frame in the sample")?;
     let damage = picture.damage.take().map(|error| error.to_string());
-    Ok((frame_of(picture)?, damage))
+    Ok((make(picture)?, damage))
 }
 
 /// Moves the decoder's planes into the neutral frame, which has luma and
 /// chroma: other colours are converted to these.
-fn frame_of(picture: oc_mjpeg::Picture) -> Result<Frame, String> {
+pub fn frame_of(picture: oc_mjpeg::Picture) -> Result<Frame, String> {
     let (width, height) = (picture.width, picture.height);
     let frame = |chroma, planes: [Option<Plane>; 3]| {
         let [y, u, v] = planes;
@@ -313,8 +328,54 @@ fn spread(plane: &oc_mjpeg::Plane, width: usize, height: usize) -> Plane {
     }
 }
 
-/// RGB, CMYK and YCCK as luma and chroma with the full range (ITU-T T.871). Ink
-/// takes light away in proportion, as there is no profile to ask.
+/// The lines of a picture as red, green and blue, with as many bits as the
+/// samples have. Those of RGB are as they were coded. YCbCr is converted by
+/// ITU-T T.871 and rounded, CMYK and YCCK as [`frame_of`] does it. Components
+/// with fewer samples than others have each more than once.
+pub fn rgb_lines(picture: &oc_mjpeg::Picture, mut line: impl FnMut(&[[u16; 3]])) -> Result<(), String> {
+    if picture.colour == Colour::Unknown {
+        return Err("unsupported MJPEG feature: components that nothing says the colours of".to_string());
+    }
+    let largest = f64::from((1u32 << picture.precision) - 1);
+    let to_sample = |value: f64| (value + 0.5).clamp(0.0, largest) as u16;
+    let (width, height) = full_size(picture);
+    let mut samples = Vec::with_capacity(width);
+    for y in 0..height {
+        samples.clear();
+        samples.extend((0..width).map(|x| light(picture, (width, height), x, y).map(to_sample)));
+        line(&samples);
+    }
+    Ok(())
+}
+
+/// Red, green and blue at a place of a picture with as many samples as its
+/// largest component. Ink takes light away in proportion, as there is no
+/// profile to ask.
+fn light(picture: &oc_mjpeg::Picture, (width, height): (usize, usize), x: usize, y: usize) -> [f64; 3] {
+    let largest = f64::from((1u32 << picture.precision) - 1);
+    let middle = f64::from(1u32 << (picture.precision - 1));
+    let mut parts = [0.0; 4];
+    for (part, plane) in parts.iter_mut().zip(&picture.planes) {
+        let (x, y) = (nearest(x, plane.width(), width), nearest(y, plane.height(), height));
+        *part = f64::from(sample(plane, x, y));
+    }
+    let [a, b, c, black] = parts;
+    // ITU-T T.871.
+    let from_luma = || {
+        let (cb, cr) = (b - middle, c - middle);
+        [a + 1.402 * cr, a - 0.344_136 * cb - 0.714_136 * cr, a + 1.772 * cb]
+    };
+    match picture.colour {
+        Colour::Grey => [a; 3],
+        Colour::YCbCr => from_luma(),
+        // No ink is the largest sample.
+        Colour::Cmyk => [a, b, c].map(|light| light * black / largest),
+        Colour::Ycck => from_luma().map(|ink| (largest - ink.clamp(0.0, largest)) * black / largest),
+        _ => [a, b, c],
+    }
+}
+
+/// RGB, CMYK and YCCK as luma and chroma with the full range (ITU-T T.871).
 fn to_luma_and_chroma<T>(
     picture: &oc_mjpeg::Picture,
     width: usize,
@@ -327,23 +388,7 @@ fn to_luma_and_chroma<T>(
     let mut planes: [Vec<T>; 3] = [0; 3].map(|_| Vec::with_capacity(width * height));
     for y in 0..height {
         for x in 0..width {
-            let mut parts = [0.0; 4];
-            for (part, plane) in parts.iter_mut().zip(&picture.planes) {
-                let (x, y) = (nearest(x, plane.width(), width), nearest(y, plane.height(), height));
-                *part = f64::from(sample(plane, x, y));
-            }
-            let [a, b, c, black] = parts;
-            let light = match picture.colour {
-                // No ink is the largest sample.
-                Colour::Cmyk => [a, b, c].map(|light| light * black / largest),
-                Colour::Ycck => {
-                    let (cb, cr) = (b - middle, c - middle);
-                    [a + 1.402 * cr, a - 0.344_136 * cb - 0.714_136 * cr, a + 1.772 * cb]
-                        .map(|ink| (largest - ink.clamp(0.0, largest)) * black / largest)
-                }
-                _ => [a, b, c],
-            };
-            let [r, g, b] = light;
+            let [r, g, b] = light(picture, (width, height), x, y);
             let luma = 0.299 * r + 0.587 * g + 0.114 * b;
             planes[0].push(to_sample(luma));
             planes[1].push(to_sample((b - luma) / 1.772 + middle));

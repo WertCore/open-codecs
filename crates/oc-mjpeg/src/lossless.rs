@@ -389,6 +389,36 @@ pub(crate) mod tests {
         }
     }
 
+    /// `tests/processes/lossless_arithmetic_*.jpg` are of this encoder, with the
+    /// picture that `tests/processes.rs` describes.
+    #[test]
+    fn the_fixtures_are_of_this_encoder() {
+        for precision in [8, 16] {
+            let largest = (1usize << precision) - 1;
+            let sample = |x: usize, y: usize, c: usize| {
+                let value = ((x * (5 + c) + y * 3) ^ ((x * y * (c + 1)) >> 3)) & 0xFFFF;
+                (value * (largest / 255) & largest) as u16
+            };
+            let source = |c: usize| Source {
+                sampling: (1, 1),
+                table: c as u8 % 2,
+                width: 37,
+                lines: (0..26).map(|y| (0..37).map(|x| sample(x, y, c)).collect()).collect(),
+            };
+            let data = encode(&Frame {
+                size: (37, 26),
+                precision,
+                predictor: 7,
+                transform: 0,
+                bounds: None,
+                interval: 9,
+                sources: (0..3).map(source).collect(),
+            });
+            let path = format!("{}/tests/processes/lossless_arithmetic_{precision}.jpg", env!("CARGO_MANIFEST_DIR"));
+            assert!(std::fs::read(&path).unwrap() == data, "{path}");
+        }
+    }
+
     /// The difference of 2^15 is the largest there is a bin for.
     #[test]
     fn the_largest_difference_has_a_code() {

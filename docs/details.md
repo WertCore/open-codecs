@@ -908,6 +908,9 @@ lossless, 8, 12 and 16 bits, one with 255 components), none with a quantized
 coefficient off its reference where one is allowed, and the 12 of T.87,
 lossless ones with the source samples and the others within their error of 3.
 
+`crates/oc-cli/tests/mjpeg.rs` holds the tool to the source of lossless RGB
+frames of SOF3, SOF11 and JPEG-LS, in `.ppm` and with `--planes`.
+
 The ITU has no streams for the hierarchical mode, and FFmpeg and libjpeg-turbo
 do not know it. The reference software of the JPEG committee (`libjpeg`) is
 said to, and was not tried. So those frames were only checked with encoders of our own
@@ -1194,7 +1197,10 @@ their `fiel` box, which is used.
 **MJPEG: what a picture becomes.** Samplings that `oc-media` has no name
 for come out of the registry as 4:4:4, with every sample as often as it
 takes; RGB, CMYK and YCCK as YCbCr 4:4:4, rounded, and without a colour
-profile. Two components are refused there, as nothing says what they are, and
+profile. So lossless RGB is not lossless there, nor in the `.yuv` of
+`ocmjpegdecode`, which says so. Its `.ppm` and `.pgm` outputs have RGB and
+greyscale samples as they are coded, and `--planes` has those of every
+component, two or 255 included. Two components are refused there, as nothing says what they are, and
 so are lossless frames after a private colour transform (Pegasus, HP).
 Whether an AVI file has the lower field first is not known from the file
 (design notes). A picture of 2^26 samples, the largest, takes up to 960 MB

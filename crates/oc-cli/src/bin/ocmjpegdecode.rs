@@ -11,6 +11,15 @@
 //! frame as luma only). Samplings without a name come out as 4:4:4, and so do
 //! RGB, CMYK and YCCK frames, converted to YCbCr. Frame order is the order of
 //! the stream. Frames are written as they come.
+//!
+//! An output whose name ends in `.ppm` or `.pgm` is an image in that format
+//! instead (one after the other, if there are several), with two bytes for a
+//! sample of more than 8 bits, the high one first. RGB and greyscale samples are
+//! in it exactly as they were coded. YCbCr is converted as JFIF has it, with each
+//! chroma sample as often as it takes, and CMYK and YCCK without a profile.
+//! `--planes` writes the samples of every component as they were coded, whatever
+//! they stand for and however many there are, one component after the other,
+//! with the bytes of `.yuv`.
 //! AVI and QuickTime files with another tag are read if their samples are
 //! JPEG images, as many a capture card had a tag of its own.
 //!
@@ -29,13 +38,14 @@
 use std::env;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
+use std::path::Path;
 use std::process::ExitCode;
 use std::time::Instant;
 
 use oc_cli::output::{check_paths, Output};
-use oc_codecs::mjpeg::{MjpegDecoder, Shown, MJPEG};
-use oc_media::Codec;
-use oc_mjpeg::Container;
+use oc_codecs::mjpeg::{frame_of, rgb_lines, MjpegDecoder, Shown, MJPEG};
+use oc_media::{Codec, Frame};
+use oc_mjpeg::{Colour, Container, Picture, Process};
 
 /// The `objectTypeIndication` of MPEG-JPEG in an `mp4v` entry's `esds`
 /// (ISO/IEC 14496-1, Table 9).
@@ -47,15 +57,62 @@ const TOLD: usize = 10;
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: ocmjpegdecode <input.mjpeg|input.jpg|input.avi|input.mkv|input.mp4> [output.yuv] \
-         [--frames N] [--threads N] [--swap-fields] [--stats]"
+        "usage: ocmjpegdecode <input.mjpeg|input.jpg|input.avi|input.mkv|input.mp4> \
+         [output.yuv|output.ppm|output.pgm] [--planes] [--frames N] [--threads N] [--swap-fields] [--stats]\n\
+         .yuv has RGB, CMYK and YCCK converted to YCbCr; .ppm and .pgm have RGB and grey samples as they are \
+         coded, and --planes those of every component"
     );
     ExitCode::from(2)
 }
 
+/// What is made of a picture before it is written.
+enum Made {
+    /// For `.yuv`, and the process if it is a lossless one and the samples were
+    /// converted.
+    Frame(Frame, Option<&'static str>),
+    Picture(Picture),
+}
+
+fn make_frame(picture: Picture) -> Result<Made, String> {
+    let lossless = matches!(picture.process, Process::Lossless | Process::JpegLs);
+    let converted = matches!(picture.colour, Colour::Rgb | Colour::Cmyk | Colour::Ycck);
+    let process = (lossless && converted).then(|| picture.process.marker(picture.arithmetic));
+    frame_of(picture).map(|frame| Made::Frame(frame, process))
+}
+
+/// How pictures are written.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Format {
+    Yuv,
+    Ppm,
+    Pgm,
+    Planes,
+}
+
+impl Format {
+    fn of(path: Option<&str>, planes: bool) -> Result<Format, String> {
+        let extension = path.and_then(|path| Path::new(path).extension()).and_then(|extension| extension.to_str());
+        let named = match extension.map(str::to_ascii_lowercase).as_deref() {
+            Some("ppm") => Format::Ppm,
+            Some("pgm") => Format::Pgm,
+            _ => Format::Yuv,
+        };
+        match (planes, named) {
+            (false, named) => Ok(named),
+            (true, Format::Yuv) => Ok(Format::Planes),
+            (true, _) => Err("--planes writes samples without a header, not a .ppm or .pgm image".into()),
+        }
+    }
+}
+
 /// Decodes units and writes the frames.
 struct Player {
-    decoder: MjpegDecoder,
+    decoder: MjpegDecoder<Made>,
+    format: Format,
+    /// Size and depth of each component of the first picture.
+    planes: Vec<(usize, usize, u8)>,
+    /// That the output is not lossless was said.
+    told_converted: bool,
     output: Output,
     swap_fields: bool,
     /// Frames that came out or should have.
@@ -87,13 +144,13 @@ impl Player {
     /// Writes one frame, after checking that it has the layout of the first:
     /// one raw file holds one layout, so a stream that changes its picture size
     /// or sampling part way stops there.
-    fn show(&mut self, shown: Result<Shown, String>) -> Result<(), String> {
+    fn show(&mut self, shown: Result<Shown<Made>, String>) -> Result<(), String> {
         if self.output.full() {
             return Ok(());
         }
         let index = self.frames;
         self.frames += 1;
-        let (frame, damage) = match shown {
+        let (made, damage) = match shown {
             Ok(shown) => shown,
             Err(error) if error.starts_with("unsupported") => return Err(error),
             Err(error) => {
@@ -104,6 +161,19 @@ impl Player {
         if let Some(damage) = damage {
             self.complain(format!("frame {index} is damaged: {damage}"));
         }
+        let frame = match made {
+            Made::Picture(picture) => return self.write_picture(index, &picture),
+            Made::Frame(frame, converted) => {
+                if let (Some(process), false, Some(_)) = (converted, self.told_converted, self.output.path()) {
+                    self.told_converted = true;
+                    eprintln!(
+                        "ocmjpegdecode: frame {index} has a lossless process ({process}), but its colours are converted to \
+                         YCbCr and rounded here; a .ppm output or --planes keeps the samples"
+                    );
+                }
+                frame
+            }
+        };
         if let Some(first) = self.output.first() {
             if frame.info != *first {
                 return Err(format!(
@@ -118,6 +188,45 @@ impl Player {
             }
         }
         self.output.write(&frame)
+    }
+
+    /// Writes the samples of a picture without going through a [`Frame`].
+    fn write_picture(&mut self, index: usize, picture: &Picture) -> Result<(), String> {
+        if self.format == Format::Planes {
+            let planes: Vec<_> =
+                picture.planes.iter().map(|plane| (plane.width(), plane.height(), plane.bits())).collect();
+            if self.planes.is_empty() {
+                let sizes: Vec<_> = planes.iter().map(|(width, height, _)| format!("{width}x{height}")).collect();
+                println!("{} planes of {} bits: {}", planes.len(), picture.precision, sizes.join(" "));
+                self.planes = planes;
+            } else if self.planes != planes {
+                return Err(format!("frame {index} does not have the planes of the first frame"));
+            }
+            return self.output.write_with(|out| {
+                picture.planes.iter().for_each(|plane| out.extend(plane.to_packed()));
+                Ok(())
+            });
+        }
+        let grey = self.format == Format::Pgm;
+        if grey && picture.colour != Colour::Grey {
+            return Err(format!("frame {index} is not greyscale: a .pgm image cannot have it, but .ppm can"));
+        }
+        let (width, height) = picture
+            .planes
+            .iter()
+            .fold((0, 0), |most, plane| (most.0.max(plane.width()), most.1.max(plane.height())));
+        let wide = picture.precision > 8;
+        self.output.write_with(|out| {
+            let (kind, largest) = (if grey { "P5" } else { "P6" }, (1u32 << picture.precision) - 1);
+            out.extend(format!("{kind}\n{width} {height}\n{largest}\n").bytes());
+            rgb_lines(picture, |line| {
+                for pixel in line {
+                    for sample in &pixel[..if grey { 1 } else { 3 }] {
+                        out.extend(&sample.to_be_bytes()[usize::from(!wide)..]);
+                    }
+                }
+            })
+        })
     }
 
     fn complain(&mut self, what: String) {
@@ -143,7 +252,7 @@ fn main() -> ExitCode {
     let mut files: Vec<String> = Vec::new();
     let mut limit = usize::MAX;
     let mut threads = oc_media::default_threads();
-    let (mut stats, mut swap_fields) = (false, false);
+    let (mut stats, mut swap_fields, mut planes) = (false, false, false);
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
         let mut number = || rest.next().and_then(|n| n.parse::<usize>().ok());
@@ -158,6 +267,7 @@ fn main() -> ExitCode {
             },
             "--swap-fields" => swap_fields = true,
             "--stats" => stats = true,
+            "--planes" => planes = true,
             option if option.starts_with("--") => return usage(),
             file => files.push(file.to_string()),
         }
@@ -170,11 +280,22 @@ fn main() -> ExitCode {
         eprintln!("ocmjpegdecode: {input}: {error}");
         return ExitCode::FAILURE;
     }
+    let format = match Format::of(files.first().map(String::as_str), planes) {
+        Ok(format) => format,
+        Err(error) => {
+            eprintln!("ocmjpegdecode: {error}");
+            return ExitCode::from(2);
+        }
+    };
     // Named directly: the registry would link every other codec too.
-    let mut decoder = MjpegDecoder::new(threads);
+    let make = if format == Format::Yuv { make_frame } else { |picture| Ok(Made::Picture(picture)) };
+    let mut decoder = MjpegDecoder::with(threads, make);
     decoder.tolerate_damage();
     let mut player = Player {
         decoder,
+        format,
+        planes: Vec::new(),
+        told_converted: false,
         output: Output::new(files.pop(), limit),
         swap_fields,
         frames: 0,
@@ -282,7 +403,11 @@ fn play_mkv(file: File, player: &mut Player) -> Result<(), String> {
     let specific = match track.codec_id.as_str() {
         "V_MJPEG" => private,
         // A BITMAPINFOHEADER, as in an AVI file.
-        "V_MS/VFW/FOURCC" if private.len() >= 40 && private[16..20].eq_ignore_ascii_case(b"MJPG") => &private[40..],
+        "V_MS/VFW/FOURCC" if private.len() >= 40
+            && [b"MJPG", b"MJLS"].iter().any(|tag| private[16..20].eq_ignore_ascii_case(*tag)) =>
+        {
+            &private[40..]
+        }
         other => return Err(format!("video track is {other}, not V_MJPEG")),
     };
     let height = Some(track.height as usize).filter(|&height| height != 0);
