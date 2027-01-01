@@ -48,6 +48,10 @@ pub struct Track {
     pub stsc: Vec<(u32, u32, u32)>,
     pub stss: Vec<u32>,
     pub default_sample_size: u32,
+    /// How many samples of `default_sample_size` the file says and has room for.
+    /// Raw audio has one for each point in time, and `stsz` has no more than ten
+    /// million of them.
+    pub constant_samples: u64,
     /// Edit list (`edts`/`elst`) in file order; empty when the track has none.
     pub edit_list: Vec<Edit>,
     /// Decode time of the first sample. Only a file that is a piece of a
@@ -660,6 +664,7 @@ fn parse_trak(data: &[u8], room: &mut ConstantSizes) -> Option<Track> {
         } else {
             // Raw audio has one sample for each point in time. Longer tables
             // of it take more memory than anyone wants to spend.
+            track.constant_samples = u64::from(count).min(room.file_size / u64::from(default_size));
             track.stsz.resize(room.take(count, default_size), default_size);
         }
     }

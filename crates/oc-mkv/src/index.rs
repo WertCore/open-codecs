@@ -60,9 +60,10 @@ struct Span {
     cut: bool,
 }
 
-/// The most samples of a file that is not in memory: a day of video and sound, in
-/// 600 MB.
-const MAX_PLACES: usize = 8_000_000;
+/// The most samples of a file that is not in memory. Dolby TrueHD has 1200 in a
+/// second, so this is four hours of that with everything else of a film, in
+/// 1.5 GB.
+const MAX_PLACES: usize = 20_000_000;
 
 /// [`max_samples`], with an end for files of any size.
 fn most(length: u64) -> usize {

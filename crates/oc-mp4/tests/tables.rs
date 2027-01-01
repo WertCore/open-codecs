@@ -126,6 +126,7 @@ fn long_raw_audio_keeps_all_samples() {
     let file = [atom(b"mdat", &media), atom(b"moov", &track)].concat();
     let track = &parse(&file).unwrap().tracks[0];
     assert_eq!(track.sample_count(), count as usize);
+    assert_eq!(track.constant_samples, count as u64);
     let table = track.sample_table();
     assert_eq!(table.len(), count as usize);
     assert_eq!(table.last(), Some(&(4 + 4 * count as u64, 4)));

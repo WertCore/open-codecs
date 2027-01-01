@@ -379,7 +379,9 @@ fn probe(path: &str, scan_limit: usize) -> std::io::Result<()> {
             "duration",
             &format!("{:.3} s ({} ticks)", track.duration_seconds(), track.duration),
         );
-        field("samples", &track.sample_count().to_string());
+        // Of raw audio the table stops before the samples do.
+        let samples = track.constant_samples.max(track.sample_count() as u64);
+        field("samples", &samples.to_string());
         field("fps (from stts)", &format!("{:.3}", track.fps()));
         if let Some(entry) = &track.sample_entry {
             field("sample entry", &entry.codec_name());
