@@ -17,6 +17,7 @@ members = [
     "crates/oc-alac",
     "crates/oc-caf",
     "crates/oc-wav",
+    "crates/oc-dts",
     "crates/oc-heif",
     "crates/oc-image",
     "crates/oc-av1",

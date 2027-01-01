@@ -361,8 +361,14 @@ impl Decoder {
         // Codebooks.
         let n_codebooks = need(&mut r, 8)? as usize + 1;
         let mut codebooks = Vec::with_capacity(n_codebooks);
+        let mut entries = 0;
         for _ in 0..n_codebooks {
-            codebooks.push(codebook::parse(&mut r)?);
+            let book = codebook::parse(&mut r)?;
+            entries += book.entries;
+            if entries > codebook::MAX_TOTAL_ENTRIES {
+                return Err(Error::Malformed("codebooks with too many entries together"));
+            }
+            codebooks.push(book);
         }
         // Time-domain transforms: placeholders, must read zero.
         let n_times = need(&mut r, 6)? as usize + 1;
@@ -655,12 +661,11 @@ impl Decoder {
 }
 
 /// Split a Matroska `A_VORBIS` CodecPrivate into its three header
-/// packets.  The packing (the "packed configuration" of RFC 5215
-/// section 3.1.1, as Matroska stores it) is: a first byte holding the
-/// header count minus one, then that many length fields — each a
-/// sequence of 7-bit groups, most-significant flag bit set on all but
-/// the last byte of the field — then the header payloads back to back,
-/// the last packet's length being implicit.
+/// packets: a first byte holding the header count minus one, then that
+/// many lengths in Xiph lacing (bytes of 255 and a smaller one, added up),
+/// then the header payloads back to back, the last packet's length being
+/// implicit. RFC 5215 packs the same headers for RTP with lengths of 7-bit
+/// groups; the two agree only below 128 bytes.
 pub fn parse_packed_headers(data: &[u8]) -> Result<Vec<&[u8]>, Error> {
     if data.is_empty() {
         return Err(Error::Malformed("empty packed Vorbis headers"));
@@ -669,18 +674,15 @@ pub fn parse_packed_headers(data: &[u8]) -> Result<Vec<&[u8]>, Error> {
     let mut pos = 1usize;
     let mut lengths = Vec::new();
     for _ in 0..count - 1 {
-        let mut value: usize = 0;
+        // Xiph lacing (the A_VORBIS mapping of Matroska): bytes of 255 and a smaller one.
+        let mut value = 0usize;
         loop {
-            if pos >= data.len() {
+            let Some(&byte) = data.get(pos) else {
                 return Err(Error::Malformed("truncated packed Vorbis header lengths"));
-            }
-            let byte = data[pos];
+            };
             pos += 1;
-            value = value
-                .checked_mul(128)
-                .and_then(|v| v.checked_add((byte & 0x7f) as usize))
-                .ok_or(Error::Malformed("packed Vorbis header length overflow"))?;
-            if byte & 0x80 == 0 {
+            value += byte as usize;
+            if byte < 255 {
                 break;
             }
         }
@@ -688,7 +690,7 @@ pub fn parse_packed_headers(data: &[u8]) -> Result<Vec<&[u8]>, Error> {
     }
     let mut out = Vec::with_capacity(count);
     for &len in &lengths {
-        if pos + len > data.len() {
+        if len > data.len() - pos {
             return Err(Error::Malformed("packed Vorbis header runs past the end"));
         }
         out.push(&data[pos..pos + len]);
@@ -745,9 +747,23 @@ pub fn decode_ogg(data: &[u8]) -> Result<Pcm, Error> {
     for group in &groups {
         let start_frames = pcm.samples.len() / pcm.channels.max(1);
         let mut dec = Decoder::new();
+        // The final granule position is the encoder's exact sample count when the
+        // stream began at granule 0 (the ordinary case). The decoded span may
+        // overshoot by less than one hop, and nothing after it is played.
+        let first = group.first().map(|p| p.granulepos);
+        let last = group.iter().rev().find(|p| p.granulepos >= 0).map(|p| p.granulepos);
+        let length = match (first, last) {
+            (Some(0), Some(last)) => usize::try_from(last).ok(),
+            _ => None,
+        };
+        let mut done = 0;
         for pkt in ogg::packets_of_pages(group) {
             let produced = dec.decode_packet(&pkt)?;
             pcm.samples.extend_from_slice(&produced);
+            done += produced.len() / dec.info().map_or(1, |info| info.channels);
+            if dec.is_ready() && length.is_some_and(|length| done >= length) {
+                break;
+            }
         }
         let Some(info) = dec.info() else {
             return Err(Error::NotVorbis);
@@ -762,18 +778,9 @@ pub fn decode_ogg(data: &[u8]) -> Result<Pcm, Error> {
         }
         pcm.vendor = dec.vendor().to_string();
         pcm.comments = dec.comments().to_vec();
-        // Trim this stream's tail to its final granule position when the
-        // stream began at granule 0 (the ordinary encoder case): the
-        // decoded span may overshoot by less than one hop, and the
-        // granule position is the encoder's exact sample count.
-        let first = group.first().map(|p| p.granulepos);
-        let last = group.iter().rev().find(|p| p.granulepos >= 0).map(|p| p.granulepos);
-        if let (Some(0), Some(last)) = (first, last) {
-            let have_end = pcm.samples.len() / pcm.channels;
-            let want_end = start_frames + last as usize;
-            if have_end > want_end {
-                pcm.samples.truncate(want_end * pcm.channels);
-            }
+        if let Some(length) = length {
+            let end = start_frames.saturating_add(length).saturating_mul(pcm.channels);
+            pcm.samples.truncate(end);
         }
     }
     if pcm.channels == 0 {
@@ -851,8 +858,11 @@ mod tests {
 
     #[test]
     fn packed_headers_multibyte_length() {
-        // Length 300 encoded as 0x82 0x2C (2*128+44=300).
-        let mut data = vec![1u8, 0x82, 0x2C];
+        // Length 300 is 255 + 45, and 200 takes one byte.
+        let data = [&[1u8, 200][..], &[b'b'; 200], b"tail"].concat();
+        let parts = parse_packed_headers(&data).unwrap();
+        assert_eq!((parts[0].len(), parts[1]), (200, &b"tail"[..]));
+        let mut data = vec![1u8, 255, 45];
         data.extend(std::iter::repeat(b'a').take(300));
         data.extend_from_slice(b"tail");
         let parts = parse_packed_headers(&data).unwrap();
