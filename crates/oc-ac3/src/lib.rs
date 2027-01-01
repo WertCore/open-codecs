@@ -228,6 +228,8 @@ const MAX_SUBSTREAMS: usize = 9;
 pub struct Decoder {
     options: Options,
     synthesis: Synthesis,
+    /// A block of each channel.
+    pcm: Box<[[f32; BLOCK]; MAX_CHANNELS]>,
     substreams: Vec<Substream>,
     route: Option<Route>,
     speakers: Option<Vec<Speaker>>,
@@ -238,6 +240,7 @@ impl Decoder {
         Decoder {
             options,
             synthesis: Synthesis::new(),
+            pcm: Box::new([[0.0; BLOCK]; MAX_CHANNELS]),
             substreams: Vec::new(),
             route: None,
             speakers: None,
@@ -354,9 +357,8 @@ impl Decoder {
         // That of the last substream is for all of them (clause E.2.8.5).
         let gains = self.gains(count - 1);
         let channels = route.speakers.len();
-        let mut pcm = [[0.0; BLOCK]; MAX_CHANNELS];
         for block in 0..blocks {
-            for (pcm, &(substream, channel)) in pcm.iter_mut().zip(&route.inputs) {
+            for (pcm, &(substream, channel)) in self.pcm.iter_mut().zip(&route.inputs) {
                 let Substream {
                     frame,
                     overlap,
@@ -377,7 +379,7 @@ impl Decoder {
             }
             let start = out.len();
             out.resize(start + BLOCK * channels, 0.0);
-            write(&pcm, route, &mut out[start..]);
+            write(&self.pcm, route, &mut out[start..]);
         }
         let samples = blocks * BLOCK;
         match sound {

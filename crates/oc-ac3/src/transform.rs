@@ -118,9 +118,11 @@ fn times(a: [f32; 2], re: f32, im: f32) -> [f32; 2] {
 #[inline(always)]
 fn first_step<const L: usize, const N: usize>(from: &Points<N>, to: &mut Points<N>, r: &Roots<L>) {
     assert!(4 * L == N);
-    let part = |x: &[f32; N], n: usize| -> [f32; L] { x[n * L..][..L].try_into().unwrap() };
-    let re = [0, 1, 2, 3].map(|n| part(&from.re, n));
-    let im = [0, 1, 2, 3].map(|n| part(&from.im, n));
+    fn part<const L: usize>(x: &[f32], n: usize) -> &[f32; L] {
+        x[n * L..][..L].try_into().unwrap()
+    }
+    let re = [0, 1, 2, 3].map(|n| part::<L>(&from.re, n));
+    let im = [0, 1, 2, 3].map(|n| part::<L>(&from.im, n));
     let mut out = [Points::<L>::ZERO; 4];
     for l in 0..L {
         let at = |n: usize| [re[n][l], im[n][l]];
@@ -171,12 +173,11 @@ fn step<const L: usize, const M: usize, const N: usize>(
 }
 
 #[inline(always)]
-fn fourier_128(x: &mut Points<128>, tables: &Tables) {
-    let mut y = Points::ZERO;
+fn fourier_128(x: &mut Points<128>, y: &mut Points<128>, tables: &Tables) {
     let steps = &tables.steps_128;
-    first_step::<32, 128>(x, &mut y, &steps.0);
-    step::<8, 4, 128>(&y, x, &steps.1);
-    step::<2, 16, 128>(x, &mut y, &steps.2);
+    first_step::<32, 128>(x, y, &steps.0);
+    step::<8, 4, 128>(y, x, &steps.1);
+    step::<2, 16, 128>(x, y, &steps.2);
     for (x, y) in [(&mut x.re, &y.re), (&mut x.im, &y.im)] {
         let (low, high) = y.split_at(64);
         let (sums, differences) = x.split_at_mut(64);
@@ -208,15 +209,15 @@ fn turn<const N: usize>(x: &mut Points<N>, turns: &Points<N>, gain: f32) {
 
 /// The steps 1 to 5 without the window. `high` is in reverse order, as its window is.
 #[inline(always)]
-fn long(x: &[f32; 256], gain: f32, tables: &Tables, low: &mut [f32; 256], high: &mut [f32; 256]) {
-    let mut z = Points::<128>::ZERO;
+fn long(x: &[f32; 256], gain: f32, tables: &Tables, work: &mut Work) {
+    let Work { z, y, low, high } = work;
     for k in 0..128 {
         z.re[k] = x[255 - 2 * k];
         z.im[k] = x[2 * k];
     }
-    turn(&mut z, &tables.long, gain);
-    fourier_128(&mut z, tables);
-    turn(&mut z, &tables.long, 1.0);
+    turn(z, &tables.long, gain);
+    fourier_128(z, y, tables);
+    turn(z, &tables.long, 1.0);
     for n in 0..64 {
         low[2 * n] = -z.im[64 + n];
         low[2 * n + 1] = z.re[63 - n];
@@ -230,7 +231,8 @@ fn long(x: &[f32; 256], gain: f32, tables: &Tables, low: &mut [f32; 256], high: 
 }
 
 #[inline(always)]
-fn short(x: &[f32; 256], gain: f32, tables: &Tables, low: &mut [f32; 256], high: &mut [f32; 256]) {
+fn short(x: &[f32; 256], gain: f32, tables: &Tables, work: &mut Work) {
+    let Work { low, high, .. } = work;
     let [first, second] = [0, 1].map(|odd| {
         let mut z = Points::<64>::ZERO;
         for k in 0..64 {
@@ -254,6 +256,14 @@ fn short(x: &[f32; 256], gain: f32, tables: &Tables, low: &mut [f32; 256], high:
     }
 }
 
+/// What the steps between leave, and both halves of the result.
+struct Work {
+    z: Points<128>,
+    y: Points<128>,
+    low: [f32; 256],
+    high: [f32; 256],
+}
+
 /// One block of one channel.
 #[derive(Clone, Copy)]
 struct Job<'a> {
@@ -263,19 +273,24 @@ struct Job<'a> {
 }
 
 #[inline(always)]
-fn synthesize(job: Job, tables: &Tables, overlap: &mut [f32; 256], out: &mut [f32; 256]) {
-    let (mut low, mut high) = ([0.0; 256], [0.0; 256]);
+fn synthesize(
+    job: Job,
+    tables: &Tables,
+    work: &mut Work,
+    overlap: &mut [f32; 256],
+    out: &mut [f32; 256],
+) {
     // The sum of both halves is doubled in step 6.
     let gain = 2.0 * job.gain;
     match job.is_short {
-        false => long(job.coefs, gain, tables, &mut low, &mut high),
-        true => short(job.coefs, gain, tables, &mut low, &mut high),
+        false => long(job.coefs, gain, tables, work),
+        true => short(job.coefs, gain, tables, work),
     }
     for n in 0..256 {
-        out[n] = low[n] * tables.window[n] + overlap[n];
+        out[n] = work.low[n] * tables.window[n] + overlap[n];
     }
     for n in 0..256 {
-        overlap[n] = high[255 - n] * tables.window[255 - n];
+        overlap[n] = work.high[255 - n] * tables.window[255 - n];
     }
 }
 
@@ -284,14 +299,16 @@ fn synthesize(job: Job, tables: &Tables, overlap: &mut [f32; 256], out: &mut [f3
 unsafe fn synthesize_avx2(
     job: Job,
     tables: &Tables,
+    work: &mut Work,
     overlap: &mut [f32; 256],
     out: &mut [f32; 256],
 ) {
-    synthesize(job, tables, overlap, out)
+    synthesize(job, tables, work, overlap, out)
 }
 
 pub struct Synthesis {
     tables: &'static Tables,
+    work: Box<Work>,
     #[cfg(target_arch = "x86_64")]
     avx2: bool,
 }
@@ -300,6 +317,12 @@ impl Synthesis {
     pub fn new() -> Synthesis {
         Synthesis {
             tables: Tables::get(),
+            work: Box::new(Work {
+                z: Points::ZERO,
+                y: Points::ZERO,
+                low: [0.0; 256],
+                high: [0.0; 256],
+            }),
             #[cfg(target_arch = "x86_64")]
             avx2: is_x86_feature_detected!("avx2"),
         }
@@ -308,7 +331,7 @@ impl Synthesis {
     /// Turns the coefficients of a block into samples. `overlap` is what the block
     /// before left for this one.
     pub fn block(
-        &self,
+        &mut self,
         coefs: &[f32; 256],
         is_short: bool,
         gain: f32,
@@ -323,9 +346,9 @@ impl Synthesis {
         #[cfg(target_arch = "x86_64")]
         if self.avx2 {
             // SAFETY: the processor was asked for AVX2.
-            return unsafe { synthesize_avx2(job, self.tables, overlap, out) };
+            return unsafe { synthesize_avx2(job, self.tables, &mut self.work, overlap, out) };
         }
-        synthesize(job, self.tables, overlap, out)
+        synthesize(job, self.tables, &mut self.work, overlap, out)
     }
 }
 
@@ -418,15 +441,15 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     fn avx2_gives_the_same_samples() {
         let mut synthesis = Synthesis::new();
-        let run = |synthesis: &Synthesis| {
+        let run = |synthesis: &mut Synthesis| {
             [false, true].map(|is_short| {
                 let (mut overlap, mut out) = (noise(3), [0.0; 256]);
                 synthesis.block(&noise(4), is_short, 0.7, &mut overlap, &mut out);
                 (overlap.map(f32::to_bits), out.map(f32::to_bits))
             })
         };
-        let wide = run(&synthesis);
+        let wide = run(&mut synthesis);
         synthesis.avx2 = false;
-        assert!(wide == run(&synthesis));
+        assert!(wide == run(&mut synthesis));
     }
 }
