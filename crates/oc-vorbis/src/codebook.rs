@@ -124,7 +124,10 @@ impl Codebook {
             .map(|(i, &l)| (i, l))
             .collect();
         if used.is_empty() {
-            return Err(Error::Malformed("codebook with no used entries"));
+            // Old encoders have codebooks for what never occurs. No code of it is
+            // valid.
+            self.tree = vec![Node::new()];
+            return Ok(());
         }
         if used.len() == 1 {
             let (entry, len) = used[0];
@@ -462,6 +465,23 @@ mod tests {
         assert_eq!(book.decode_scalar(&mut r), Ok(0));
         // (A third read would need a second byte to hit end-of-packet;
         // the bit reader's own tests cover that state.)
+    }
+
+    #[test]
+    fn a_codebook_that_is_never_used_is_no_error() {
+        // Sparse, and none of the three entries has a length.
+        let mut w = Writer::new();
+        w.w(0x564342, 24);
+        w.w(1, 16);
+        w.w(3, 24);
+        w.w(0b10, 2);
+        w.w(0, 3);
+        w.w(0, 4);
+        let book = parse(&mut BitReader::new(&w.bytes)).unwrap();
+        for bits in [[0], [0xFF]] {
+            let read = book.decode_scalar(&mut BitReader::new(&bits));
+            assert_eq!(read, Err(ReadFail::InvalidCode));
+        }
     }
 
     #[test]
