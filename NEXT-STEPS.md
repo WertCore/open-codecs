@@ -380,8 +380,7 @@ they are there; `ocaudio` puts silence where a packet is damaged, says so and en
 exit code 3. It reads these files packet by packet. `ocaudio` writes a WAVE file of the stream's depth and
 `ocprobe` lists the format; `tests/alac.ps1` is the oracle test. On one thread of an M2
 it takes 57 to 76 % of the time of CoreAudio and 37 to 43 % of FFmpeg's
-(`docs/details.md`). Open: speed on a real x86_64 CPU, the player, and `ocaudio` reading MP3,
-Ogg, AVI and MPEG-TS packet by packet.
+(`docs/details.md`). What is open is in Task 5.
 
 **AVI demuxing. Done.** `crates/oc-avi` is a dependency-free RIFF/AVI
 demuxer: `hdrl` (`avih`, `strl`/`strh`/`strf`, optional `strn`, OpenDML
@@ -474,6 +473,172 @@ loop filter.
 Reuse the CABAC arithmetic coder where the syntax
 allows, and keep `oc-hevc` untouched by extracting genuinely shared pieces (bit
 reader, YUV plane handling, the player) into a common crate at that point.
+
+## Task 5 — Later: not supported yet
+
+What was left out on purpose. Each is an error by name today, is named in the output, or
+is a cost that is known. Take them up as features of their own.
+
+### Apple Lossless and the containers (#58)
+
+**Can be done as it is**
+
+* **The player.** ALAC sound in `oc-player`, for MP4, QuickTime and Matroska, once the
+  photos app is merged.
+* **Reading packet by packet.** `ocaudio` still loads MP3, Ogg, AVI and MPEG-TS files
+  whole. Ogg first needs a reader in `oc-vorbis` that gives packets one by one.
+* **Damage that still decodes.** ALAC has no checksum, so a changed packet can become
+  wrong sound without a message. Clusters of Matroska files often have a CRC-32, which
+  `ocaudio` could check while it reads, and then warn. MP4 has nothing of the kind.
+* **Matroska tracks packed with bzlib or lzo1x.** Both need a decompressor of our own, with
+  a limit on the output like `oc-inflate`. RFC 9559 advises against them, so old files
+  only.
+* **MP4 files that were cut off before their `moov`.** Nothing says where the samples
+  are. For H.264 and HEVC they could be found by their lengths and headers, with the
+  parameter sets from a good file of the same camera; for ALAC by trying packets with
+  a given cookie. This is repair, so a tool of its own and never a silent guess.
+
+**Needs material first**
+
+* **Encrypted files** (`cenc` and the like in MP4, `ContentEncryption` in Matroska). Only
+  with a key that the user gives, and never around a protection. Needs the text of ISO/IEC
+  23001-7 and test files with known keys.
+* **ALAC with program config or coupling elements before the last channel, and packets of
+  more than 4096 samples.** CoreAudio refuses them, no description says what they mean,
+  and no encoder is known to write them. Needs a real file or a description.
+* **`cmov` with a method other than zlib.** Needs a description and a file.
+
+**Needs a machine**
+
+* `tests/alac.ps1` with PowerShell, and the speed on a real x86_64 CPU.
+
+### DTS and DTS-HD (#62)
+
+`docs/dts.md` has the details and comes with that PR.
+
+**Can be done as it is**
+
+* **The player.** DTS sound in `oc-player`, once the photos app is merged, and cutting it
+  in the editor of the app.
+* **MPEG-TS packet by packet.** `oc-ts` reads the whole file: 205 MB for one of 66 MB, where
+  the other containers need 3 to 5. A reader that gives packets one by one helps every
+  codec in MPEG-TS, not only DTS.
+* **Dynamic range and downmix.** The values in the stream are read and not applied. Both as
+  options, off by default, so that the output stays exact.
+* **More than one audio asset or presentation.** Only the first is decoded. `ocprobe` could
+  list them, and `ocaudio` could take a choice.
+
+**Needs tables, a description or a file first**
+
+* **DTS Express (LBR).** The standard does not print its tables. They would have to be
+  measured like the other constants, if that is possible at all, and checked without a
+  decoder.
+* **Height channels and objects of DTS:X.** The channel bed plays and the output says that
+  there is more. No public text describes them.
+* **All of 352.8 and 384 kHz.** Only the lowest of four frequency bands is decoded, as 88.2 or
+  96 kHz. How the four are joined is not in the standard, and there is no sample.
+* **LFE channel at 128 times its rate in lossless streams.** It decodes, but without a
+  sample nobody knows whether it is exact, so `Frame::lossless` is false.
+* **Rare forms, rejected by name.** In the core: partial subsubframes, user defined
+  arrangements, those above five channels, and revisions above 7. In the extensions: XCH
+  with more than one channel and X96 revisions above 8. In lossless streams: more than 24
+  bits or 32 channels, channel sets of different rates or widths, no speaker mask, and a
+  syntax version above 1. No sample of any of them is known.
+
+**Cannot be solved by the decoder alone**
+
+* **Damage that still decodes.** Most DTS sound data has no checksum, so a changed unit can
+  become wrong sound without a message. The CRC-32 of Matroska clusters would help here
+  too.
+
+**Needs a machine**
+
+* `tests/dts.ps1` with PowerShell, the speed on a real x86_64 CPU, a second decoder to compare
+  Master Audio with, and a real file with a `dtsc`, `dtsh`, `dtsl` or `dtse` entry.
+
+### FLAC (#69)
+
+`docs/details.md` has the details and comes with that PR. Everything in RFC 9639 decodes, so
+nothing of the format itself is open.
+
+**Can be done as it is**
+
+* **The player.** FLAC sound in `oc-player`, once the photos app (#37), which rewrites that
+  crate, is merged. `oc_flac::Reader::seek` and `oc_ogg::seek` are there for it.
+* **WAVE files over 4 GiB.** `ocaudio` ends with an error there, for every codec. `RF64` (EBU Tech
+  3306) has room for more. It belongs into the one place that writes the files of all codecs,
+  after the PRs that change it now.
+
+**Needs a machine**
+
+* `tests/flac.ps1` with PowerShell, and the speed on a real x86_64 CPU.
+
+### Opus and Ogg (#70)
+
+**Can be done as it is**
+
+* **The player.** Opus and Vorbis sound in `oc-player`, once the photos app is merged.
+* **MPEG-TS packet by packet.** `oc-ts` loads the whole file; the sound of Opus is already
+  written packet by packet. One reader in `oc-ts` helps every codec.
+* **SILK sample by sample like libopus at 48 kHz.** RFC 6716 (4.2.9) leaves the filter from
+  the rate of SILK to 48 kHz to the decoder, and ours is another one, 48 dB apart. To be
+  equal, its coefficients and integer steps would have to come from the source in the
+  appendix. That is a decision about ground rule 1, not a missing feature: the samples
+  before the filter are right, and all official vectors pass.
+* **Loudness tags.** `R128_TRACK_GAIN` and `R128_ALBUM_GAIN` are not applied, as in other
+  decoders. They could be an option, off by default.
+
+**Needs a description or a file first**
+
+* **Opus in CAF with more than two channels.** No text says where the mapping of the
+  channels would be, and CoreAudio refuses such files.
+* **The final text of Opus in MPEG-TS.** Only the draft 0.1.3 is public; the files of FFmpeg
+  follow it.
+* **A real file with mapping family 3** (ambisonics with a matrix). It decodes, but no
+  encoder here writes it, so it is only tested against the formulas of RFC 8486.
+
+**Needs a machine**
+
+* `tests/opus.ps1` with PowerShell, and the speed on a real x86_64 CPU.
+
+### AC-3 and E-AC-3 (#71)
+
+**Can be done as it is, once #69 is merged**
+
+* **A change of the sample rate inside a file.** What follows is silence now, as a WAVE file
+  has one rate. #69 writes another file when the format changes, and AC-3 can use the same.
+  Not done here, because it would be the same change to the same lines twice.
+
+**Needs material first**
+
+* **Objects of Dolby Atmos.** `oc-ac3` plays the channel bed and says that there is more.
+  How the objects are packed is in ETSI TS 103 420, but not how a player places them in a
+  room, and neither FFmpeg nor CoreAudio's `AudioConverter` gives output to compare with. It
+  needs a reference rendering of a public stream.
+* **Half sample rates of E-AC-3 (24, 22.05 and 16 kHz).** They decode, but no public stream,
+  no encoder and no other decoder was found, and the current edition of the standard has
+  dropped them. The decoder takes whichever of two bit allocations gives a valid frame. One
+  real stream would settle it.
+* **Angle and chaos of enhanced coupling.** Editions up to V1.3.1 describe them; V1.4.1
+  makes the fields reserved, and CoreAudio ignores them, as `oc-ac3` does. No public stream
+  uses enhanced coupling, so nobody knows whether one has them.
+
+**Cannot be solved by the decoder alone**
+
+* **Mixing of two programmes**, such as a description for the blind into the main sound.
+  `ocaudio --programme` decodes either. The levels are in the stream, but the two often come
+  in separate streams, and nothing here plays two at once.
+* **A choice of the voices of karaoke streams.** All channels come out, and the stereo mix
+  is the one of the standard's Annex C. Anything more is a control of a player, which that
+  annex leaves open.
+
+**Needs a machine**
+
+* **Speed on a real x86_64 processor.** The output is checked under Rosetta, with and
+  without AVX2. Its speed there says nothing.
+* **The player.** `oc-player` does not play AC-3 yet. PR #37 rewrites it at the moment;
+  after that, `oc_cli::sound::open` gives it the samples. Playing on Windows has to be tried
+  on Windows.
 
 ## Definition of done for each item
 
