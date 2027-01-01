@@ -94,6 +94,19 @@ fn the_input_is_not_overwritten() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn a_pipe_is_written_to_directly() {
+    let folder = Folder::new("pipe");
+    let stream = "oc-avc/tests/data/gray.264";
+    let input = PathBuf::from(format!("{}/../{stream}", env!("CARGO_MANIFEST_DIR")));
+    let output = folder.0.join("out.yuv");
+    assert!(run(AVC, &input, &output).status.success());
+    let pictures = fs::read(&output).unwrap();
+    let piped = run(AVC, &input, Path::new("/dev/stdout"));
+    assert!(piped.status.success() && piped.stdout.starts_with(&pictures));
+}
+
 /// Pictures before the damage are kept, but not in place of another file.
 #[test]
 fn a_part_of_a_video_replaces_nothing() {

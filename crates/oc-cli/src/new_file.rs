@@ -1,6 +1,6 @@
 //! Files that the tools write.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 pub struct NewFile {
     place: PathBuf,
     beside: Option<PathBuf>,
-    replaces: bool,
+    replaced: Option<Metadata>,
     keep: bool,
     file: Option<BufWriter<File>>,
 }
@@ -19,41 +19,43 @@ pub struct NewFile {
 impl NewFile {
     pub fn create(path: &Path) -> io::Result<NewFile> {
         let before = fs::metadata(path).ok();
+        let is_device = before.as_ref().is_some_and(|before| !before.is_file());
         let mut new = NewFile {
             // That of a link is the file it leads to.
             place: fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()),
             beside: None,
-            replaces: before.is_some(),
+            replaced: before.filter(|_| !is_device),
             keep: false,
             file: None,
         };
-        let is_device = before.as_ref().is_some_and(|before| !before.is_file());
         if is_device || path.starts_with("/dev") {
             new.file = Some(BufWriter::new(File::create(path)?));
             return Ok(new);
         }
-        if before.is_some() {
+        let mut options = OpenOptions::new();
+        options.write(true);
+        if new.replaced.is_some() {
             // Whoever may not write to it may not replace it.
-            OpenOptions::new().write(true).open(path)?;
+            options.open(path)?;
+            access::keep_private(&mut options);
         }
         let mut number = 0;
-        let (beside, file) = loop {
+        let file = loop {
             let name = format!(".oc-{}-{number}.part", std::process::id());
             let beside = new.place.with_file_name(name);
-            let options = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&beside);
-            match options {
-                Ok(file) => break (beside, file),
+            match options.create_new(true).open(&beside) {
+                Ok(file) => {
+                    new.beside = Some(beside);
+                    break file;
+                }
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => number += 1,
                 Err(error) => return Err(error),
             }
         };
-        (new.beside, new.file) = (Some(beside), Some(BufWriter::new(file)));
-        if let (Some(before), Some(beside)) = (before, &new.beside) {
-            fs::set_permissions(beside, before.permissions())?;
+        if let Some(before) = &new.replaced {
+            access::belong_as(&file, before)?;
         }
+        new.file = Some(BufWriter::new(file));
         Ok(new)
     }
 
@@ -75,6 +77,9 @@ impl NewFile {
     fn name(&mut self) -> io::Result<()> {
         if let Some(mut file) = self.file.take() {
             file.flush()?;
+            if let Some(before) = &self.replaced {
+                access::open_as(file.get_ref(), before)?;
+            }
         }
         if let Some(beside) = &self.beside {
             fs::rename(beside, &self.place)?;
@@ -108,7 +113,7 @@ impl Seek for NewFile {
 
 impl Drop for NewFile {
     fn drop(&mut self) {
-        if self.keep && !self.replaces && self.name().is_ok() {
+        if self.keep && self.replaced.is_none() && self.name().is_ok() {
             return;
         }
         self.file = None;
@@ -131,6 +136,52 @@ pub fn check_paths(input: impl AsRef<Path>, output: impl AsRef<Path>) -> Result<
         return Err("the output would overwrite the input".into());
     }
     Ok(())
+}
+
+/// Who may read the file that replaces another.
+#[cfg(unix)]
+mod access {
+    use super::*;
+    use std::os::unix::fs::{fchown, MetadataExt, OpenOptionsExt, PermissionsExt};
+
+    /// Until it is whole, nobody else, as the other may not be for everyone.
+    pub fn keep_private(options: &mut OpenOptions) {
+        options.mode(0o600);
+    }
+
+    /// Gives it the owner and the group of the other, or refuses to go on.
+    pub fn belong_as(file: &File, before: &Metadata) -> io::Result<()> {
+        let now = file.metadata()?;
+        if (now.uid(), now.gid()) == (before.uid(), before.gid()) {
+            return Ok(());
+        }
+        let result = fchown(file, Some(before.uid()), Some(before.gid()));
+        result.map_err(|_| {
+            let message = "the file there belongs to another user or group, and is not replaced";
+            io::Error::new(io::ErrorKind::PermissionDenied, message)
+        })
+    }
+
+    /// Lets those read and write it who could before, and nothing else of the mode.
+    pub fn open_as(file: &File, before: &Metadata) -> io::Result<()> {
+        file.set_permissions(fs::Permissions::from_mode(before.mode() & 0o777))
+    }
+}
+
+/// Windows gives a file what its folder says.
+#[cfg(not(unix))]
+mod access {
+    use super::*;
+
+    pub fn keep_private(_: &mut OpenOptions) {}
+
+    pub fn belong_as(_: &File, _: &Metadata) -> io::Result<()> {
+        Ok(())
+    }
+
+    pub fn open_as(_: &File, _: &Metadata) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 #[cfg(unix)]
@@ -222,6 +273,51 @@ mod tests {
         assert_eq!(folder.files(), files(&[("a", b"before")]));
         assert!(NewFile::create(&folder.0.join("no/such")).is_err());
         assert!(NewFile::create(&folder.0).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn those_who_could_read_the_old_file_can_read_the_new_one() {
+        use std::os::unix::fs::{chown, MetadataExt, PermissionsExt};
+        let folder = Folder::new("access");
+        let path = folder.0.join("a");
+        let mode = |path: &Path| fs::metadata(path).unwrap().mode() & 0o7777;
+        // A new one is like any other.
+        fs::write(folder.0.join("other"), b"").unwrap();
+        write(&path, b"new").unwrap();
+        assert_eq!(mode(&path), mode(&folder.0.join("other")));
+        for (before, after) in [
+            (0o600, 0o600),
+            (0o640, 0o640),
+            (0o666, 0o666),
+            (0o6755, 0o755),
+        ] {
+            fs::set_permissions(&path, fs::Permissions::from_mode(before)).unwrap();
+            let file = NewFile::create(&path).unwrap();
+            let beside = file.beside.clone().unwrap();
+            assert_eq!(mode(&beside), 0o600);
+            file.finish().unwrap();
+            assert_eq!(mode(&path), after, "{before:o}");
+        }
+
+        // Another group of this user stays, and another user is not replaced.
+        let groups = std::process::Command::new("id").arg("-G").output().unwrap();
+        let groups = String::from_utf8(groups.stdout).unwrap();
+        for group in groups
+            .split_whitespace()
+            .map(|group| group.parse().unwrap())
+        {
+            if chown(&path, None, Some(group)).is_ok() {
+                write(&path, b"again").unwrap();
+                assert_eq!(fs::metadata(&path).unwrap().gid(), group);
+            }
+        }
+        let mine = File::options().write(true).open(&path).unwrap();
+        let root = fs::metadata("/").unwrap();
+        if mine.metadata().unwrap().uid() != root.uid() {
+            let error = access::belong_as(&mine, &root).unwrap_err();
+            assert!(error.to_string().contains("another user"), "{error}");
+        }
     }
 
     #[test]
