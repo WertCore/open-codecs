@@ -53,8 +53,17 @@ impl Md5 {
         for samples in samples.chunks(4096) {
             let start = self.waiting.len();
             self.waiting.resize(start + samples.len() * BYTES, 0);
-            let to = self.waiting[start..].chunks_exact_mut(BYTES);
-            for (to, sample) in to.zip(samples) {
+            let mut fours = samples.chunks_exact(4);
+            let mut to = self.waiting[start..].chunks_exact_mut(4 * BYTES);
+            for (to, four) in (&mut to).zip(&mut fours) {
+                let mut word = 0u128;
+                for (i, &sample) in four.iter().enumerate() {
+                    word |= u128::from(sample as u32 & (u32::MAX >> (32 - 8 * BYTES))) << (8 * BYTES * i);
+                }
+                to.copy_from_slice(&word.to_le_bytes()[..4 * BYTES]);
+            }
+            let to = to.into_remainder().chunks_exact_mut(BYTES);
+            for (to, sample) in to.zip(fours.remainder()) {
                 to.copy_from_slice(&sample.to_le_bytes()[..BYTES]);
             }
             self.length += (samples.len() * BYTES) as u64;

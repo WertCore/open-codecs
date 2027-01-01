@@ -12,9 +12,10 @@ pub const MAX_ORDER: usize = 32;
 /// A linear predictor: the weight of the last sample first.
 #[derive(Clone, Debug)]
 pub struct Linear {
-    pub order: usize,
-    pub shift: u32,
-    pub coefs: [i32; MAX_ORDER],
+    order: usize,
+    shift: u32,
+    /// With zeros behind them, to take four from any.
+    coefs: [i32; MAX_ORDER + 3],
     /// Whether no sum of products can leave 32 bits.
     narrow: bool,
 }
@@ -23,7 +24,7 @@ impl Linear {
     /// `coef_bits` are the bits of a coefficient, `sample_bits` those of a sample.
     pub fn new(coefs: &[i32], shift: u32, coef_bits: u32, sample_bits: u32) -> Linear {
         let order = coefs.len();
-        let mut all = [0; MAX_ORDER];
+        let mut all = [0; MAX_ORDER + 3];
         all[..order].copy_from_slice(coefs);
         // A.3 of the RFC.
         let sum_bits = coef_bits + sample_bits + order.next_power_of_two().trailing_zeros();
@@ -39,19 +40,23 @@ impl Linear {
     /// least as many as the order.
     pub fn restore(&self, x: &mut [i32], from: usize, to: usize, simd: bool) {
         assert!((1..=MAX_ORDER).contains(&self.order) && self.order <= from && to <= x.len());
-        if from >= to {
-            return;
+        // The kernels look four samples back, whatever the order.
+        let first = from.max(4).min(to);
+        for i in from..first {
+            x[i] = self.next(&x[..i], x[i]);
         }
-        let whole = from + (to - from) / 4 * 4;
-        // SAFETY: the samples before `from` and up to `to` exist, and `vector`
-        // looks at what the CPU has.
-        unsafe {
+        let whole = first + (to - first) / 4 * 4;
+        if whole > first {
             let at = x.as_mut_ptr();
-            if !(simd && vector(self, at, from, whole)) {
-                kernel::restore::<kernel::Plain>(self, at, from, whole);
+            // SAFETY: the samples before `first` and up to `whole` exist, and
+            // `vector` looks at what the CPU has.
+            unsafe {
+                if !(simd && vector(self, at, first, whole)) {
+                    kernel::restore::<kernel::Plain>(self, at, first, whole);
+                }
             }
         }
-        for i in whole..to {
+        for i in whole.max(from)..to {
             x[i] = self.next(&x[..i], x[i]);
         }
     }
@@ -174,17 +179,17 @@ mod kernel {
     ///
     /// # Safety
     ///
-    /// The CPU must have the features the implementation is for, and `x` four
-    /// samples.
+    /// The CPU must have the features the implementation is for, and a pointer to
+    /// four numbers has to have them.
     pub trait Sums {
         type Narrow: Copy;
         type Wide: Copy;
         unsafe fn narrow() -> Self::Narrow;
-        /// Adds four samples times `c`, modulo 2^32.
-        unsafe fn add(sums: Self::Narrow, x: *const i32, c: i32) -> Self::Narrow;
+        /// Adds four coefficients times the sample `x`, modulo 2^32.
+        unsafe fn add(sums: Self::Narrow, c: *const i32, x: i32) -> Self::Narrow;
         unsafe fn narrow_sums(sums: Self::Narrow) -> [i32; 4];
         unsafe fn wide() -> Self::Wide;
-        unsafe fn add_wide(sums: Self::Wide, x: *const i32, c: i32) -> Self::Wide;
+        unsafe fn add_wide(sums: Self::Wide, c: *const i32, x: i32) -> Self::Wide;
         unsafe fn wide_sums(sums: Self::Wide) -> [i64; 4];
     }
 
@@ -198,9 +203,9 @@ mod kernel {
             [0; 4]
         }
         #[inline(always)]
-        unsafe fn add(mut sums: [i32; 4], x: *const i32, c: i32) -> [i32; 4] {
+        unsafe fn add(mut sums: [i32; 4], c: *const i32, x: i32) -> [i32; 4] {
             for (i, sum) in sums.iter_mut().enumerate() {
-                *sum = sum.wrapping_add((*x.add(i)).wrapping_mul(c));
+                *sum = sum.wrapping_add((*c.add(i)).wrapping_mul(x));
             }
             sums
         }
@@ -213,9 +218,9 @@ mod kernel {
             [0; 4]
         }
         #[inline(always)]
-        unsafe fn add_wide(mut sums: [i64; 4], x: *const i32, c: i32) -> [i64; 4] {
+        unsafe fn add_wide(mut sums: [i64; 4], c: *const i32, x: i32) -> [i64; 4] {
             for (i, sum) in sums.iter_mut().enumerate() {
-                *sum += i64::from(*x.add(i)) * i64::from(c);
+                *sum += i64::from(*c.add(i)) * i64::from(x);
             }
             sums
         }
@@ -225,76 +230,60 @@ mod kernel {
         }
     }
 
-    /// Samples that the vectors leave out. One that is in the last four would
-    /// have to travel from there into a vector and back before the next.
-    const NEAR: usize = 7;
-
     /// Restores a multiple of four samples.
+    ///
+    /// Four at once get what the ones before the last four add, and what the first
+    /// two of those add. What is then missing are products of the last two samples
+    /// and of the new ones, which would take too long to get into a vector.
     ///
     /// # Safety
     ///
-    /// That of [`Sums`], and `x` must have all samples before `to`, as many as
-    /// the order of them before `from`.
+    /// That of [`Sums`], and `x` must have all samples before `to`, four of them
+    /// and as many as the order before `from`.
     #[inline(always)]
     pub unsafe fn restore<S: Sums>(p: &Linear, x: *mut i32, from: usize, to: usize) {
-        macro_rules! orders {
-            ($run:ident) => {
-                match p.order {
-                    1 => $run::<S, 1>(p, x, from, to),
-                    2 => $run::<S, 2>(p, x, from, to),
-                    3 => $run::<S, 3>(p, x, from, to),
-                    4 => $run::<S, 4>(p, x, from, to),
-                    5 => $run::<S, 5>(p, x, from, to),
-                    6 => $run::<S, 6>(p, x, from, to),
-                    _ => $run::<S, NEAR>(p, x, from, to),
-                }
-            };
-        }
         if p.narrow {
-            orders!(narrow)
+            narrow::<S>(p, x, from, to)
         } else {
-            orders!(wide)
+            wide::<S>(p, x, from, to)
         }
     }
 
     macro_rules! run {
         ($name:ident, $type:ty, $zero:ident, $add:ident, $sums:ident) => {
             #[inline(always)]
-            unsafe fn $name<S: Sums, const N: usize>(
-                p: &Linear,
-                x: *mut i32,
-                from: usize,
-                to: usize,
-            ) {
-                let mut near = [0 as $type; N];
-                let mut past = [0 as $type; N];
-                for j in 0..N {
-                    near[j] = <$type>::from(p.coefs[j]);
-                    past[j] = <$type>::from(*x.add(from - 1 - j));
-                }
+            unsafe fn $name<S: Sums>(p: &Linear, x: *mut i32, from: usize, to: usize) {
+                let c = &p.coefs;
+                let times = |s: i32, c: i32| <$type>::from(s).wrapping_mul(<$type>::from(c));
+                let mut near = [*x.add(from - 2), *x.add(from - 1)];
                 let mut i = from;
                 while i < to {
-                    let mut far = [0 as $type; 4];
-                    if p.order > N {
-                        let mut sums = S::$zero();
-                        for j in N..p.order {
-                            sums = S::$add(sums, x.add(i - 1 - j), p.coefs[j]);
-                        }
-                        far = S::$sums(sums);
+                    let mut sums = S::$zero();
+                    for back in (5..p.order + 1).rev() {
+                        sums = S::$add(sums, c.as_ptr().add(back - 1), *x.add(i - back));
                     }
-                    for (m, &far) in far.iter().enumerate() {
-                        let mut sum = far;
-                        for j in (0..N).rev() {
-                            sum = sum.wrapping_add(near[j].wrapping_mul(past[j]));
-                        }
-                        let at = x.add(i + m);
-                        let sample = ((sum >> p.shift) as i32).wrapping_add(*at);
-                        *at = sample;
-                        for j in (1..N).rev() {
-                            past[j] = past[j - 1];
-                        }
-                        past[0] = <$type>::from(sample);
-                    }
+                    sums = S::$add(sums, c.as_ptr().add(3), *x.add(i - 4));
+                    sums = S::$add(sums, c.as_ptr().add(2), *x.add(i - 3));
+                    let far = S::$sums(sums);
+
+                    let [a, b] = near;
+                    let next = |sum: $type, last: i32, m: usize| {
+                        let sum = sum.wrapping_add(times(last, c[0]));
+                        ((sum >> p.shift) as i32).wrapping_add(*x.add(i + m))
+                    };
+                    let sum = far[0].wrapping_add(times(a, c[1]));
+                    let s0 = next(sum, b, 0);
+                    let sum = far[1].wrapping_add(times(a, c[2]));
+                    let s1 = next(sum.wrapping_add(times(b, c[1])), s0, 1);
+                    let sum = far[2].wrapping_add(times(a, c[3]));
+                    let sum = sum.wrapping_add(times(b, c[2]));
+                    let s2 = next(sum.wrapping_add(times(s0, c[1])), s1, 2);
+                    let sum = far[3].wrapping_add(times(a, c[4]));
+                    let sum = sum.wrapping_add(times(b, c[3]));
+                    let sum = sum.wrapping_add(times(s0, c[2]));
+                    let s3 = next(sum.wrapping_add(times(s1, c[1])), s2, 3);
+                    x.add(i).cast::<[i32; 4]>().write([s0, s1, s2, s3]);
+                    near = [s2, s3];
                     i += 4;
                 }
             }
@@ -319,8 +308,8 @@ mod neon {
             vdupq_n_s32(0)
         }
         #[inline(always)]
-        unsafe fn add(sums: int32x4_t, x: *const i32, c: i32) -> int32x4_t {
-            vmlaq_n_s32(sums, vld1q_s32(x), c)
+        unsafe fn add(sums: int32x4_t, c: *const i32, x: i32) -> int32x4_t {
+            vmlaq_n_s32(sums, vld1q_s32(c), x)
         }
         #[inline(always)]
         unsafe fn narrow_sums(sums: int32x4_t) -> [i32; 4] {
@@ -331,11 +320,11 @@ mod neon {
             (vdupq_n_s64(0), vdupq_n_s64(0))
         }
         #[inline(always)]
-        unsafe fn add_wide(sums: Self::Wide, x: *const i32, c: i32) -> Self::Wide {
-            let x = vld1q_s32(x);
+        unsafe fn add_wide(sums: Self::Wide, c: *const i32, x: i32) -> Self::Wide {
+            let c = vld1q_s32(c);
             (
-                vmlal_n_s32(sums.0, vget_low_s32(x), c),
-                vmlal_n_s32(sums.1, vget_high_s32(x), c),
+                vmlal_n_s32(sums.0, vget_low_s32(c), x),
+                vmlal_n_s32(sums.1, vget_high_s32(c), x),
             )
         }
         #[inline(always)]
@@ -368,9 +357,9 @@ mod avx2 {
             _mm_setzero_si128()
         }
         #[inline(always)]
-        unsafe fn add(sums: __m128i, x: *const i32, c: i32) -> __m128i {
-            let x = _mm_loadu_si128(x.cast());
-            _mm_add_epi32(sums, _mm_mullo_epi32(x, _mm_set1_epi32(c)))
+        unsafe fn add(sums: __m128i, c: *const i32, x: i32) -> __m128i {
+            let c = _mm_loadu_si128(c.cast());
+            _mm_add_epi32(sums, _mm_mullo_epi32(c, _mm_set1_epi32(x)))
         }
         #[inline(always)]
         unsafe fn narrow_sums(sums: __m128i) -> [i32; 4] {
@@ -381,9 +370,9 @@ mod avx2 {
             _mm256_setzero_si256()
         }
         #[inline(always)]
-        unsafe fn add_wide(sums: __m256i, x: *const i32, c: i32) -> __m256i {
-            let x = _mm256_cvtepi32_epi64(_mm_loadu_si128(x.cast()));
-            _mm256_add_epi64(sums, _mm256_mul_epi32(x, _mm256_set1_epi64x(c.into())))
+        unsafe fn add_wide(sums: __m256i, c: *const i32, x: i32) -> __m256i {
+            let c = _mm256_cvtepi32_epi64(_mm_loadu_si128(c.cast()));
+            _mm256_add_epi64(sums, _mm256_mul_epi32(c, _mm256_set1_epi64x(x.into())))
         }
         #[inline(always)]
         unsafe fn wide_sums(sums: __m256i) -> [i64; 4] {

@@ -142,7 +142,7 @@ impl<'a> Bits<'a> {
         let zeros = self.word.leading_zeros();
         let folded = if zeros + k < self.valid {
             let code = self.word << zeros;
-            self.word = code << 1 << k;
+            self.word = code.wrapping_shl(k + 1);
             self.valid -= zeros + 1 + k;
             // The one that ends the prefix is still on top of the low bits.
             let low = (code >> (63 - k)) as u32;

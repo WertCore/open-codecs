@@ -6,7 +6,7 @@
 
 use std::io::{self, Read, Seek, SeekFrom};
 
-use crate::metadata::{seek_points, BlockHeader, BlockKind, Comments};
+use crate::metadata::{seek_points, BlockHeader, BlockKind, Comments, SeekPoint};
 use crate::{frame, Decoder, Error, FrameHeader, StreamInfo};
 
 /// A metadata block and where its contents are.
@@ -47,25 +47,26 @@ const CHUNK: usize = 64 << 10;
 struct Window<R> {
     source: R,
     data: Vec<u8>,
-    /// Where `data` starts.
-    offset: u64,
+    /// Where `data` starts, and the source is behind it. Nothing if that is not
+    /// so.
+    offset: Option<u64>,
 }
 
 impl<R: Read + Seek> Window<R> {
     /// The bytes from `offset` on: at least `size`, or all there are.
     fn at(&mut self, offset: u64, size: usize) -> io::Result<&[u8]> {
-        let held = offset.checked_sub(self.offset);
+        let held = self.offset.and_then(|start| offset.checked_sub(start));
         let held = held.filter(|&skip| skip <= self.data.len() as u64);
         let mut skip = held.unwrap_or(0) as usize;
         if held.is_none() {
             self.data.clear();
-            self.offset = offset;
             self.source.seek(SeekFrom::Start(offset))?;
+            self.offset = Some(offset);
         }
         if self.data.len() - skip < size {
             self.data.copy_within(skip.., 0);
             self.data.truncate(self.data.len() - skip);
-            self.offset += skip as u64;
+            self.offset = Some(offset);
             skip = 0;
             let more = (size - self.data.len()).max(CHUNK);
             self.data.reserve(more);
@@ -73,6 +74,11 @@ impl<R: Read + Seek> Window<R> {
             source.take(more as u64).read_to_end(&mut self.data)?;
         }
         Ok(&self.data[skip..])
+    }
+
+    fn forget(&mut self) {
+        self.data = Vec::new();
+        self.offset = None;
     }
 }
 
@@ -111,7 +117,7 @@ impl<R: Read + Seek> Reader<R> {
             window: Window {
                 source,
                 data: Vec::new(),
-                offset: u64::MAX,
+                offset: None,
             },
             length,
             decoder: Decoder::new(None),
@@ -198,8 +204,7 @@ impl<R: Read + Seek> Reader<R> {
             }
         };
         // A large picture is not to stay in memory.
-        self.window.data = Vec::new();
-        self.window.offset = u64::MAX;
+        self.window.forget();
         self.metadata_error = self.metadata_error.or(error);
         self.decoder = Decoder::new(info);
         if let Some(info) = info {
@@ -252,9 +257,7 @@ impl<R: Read + Seek> Reader<R> {
     /// The contents of a metadata block, shorter if the file is.
     pub fn read_block(&mut self, block: &Block) -> io::Result<Vec<u8>> {
         let mut bytes = Vec::new();
-        // The next use of the window has to seek again.
-        self.window.data.clear();
-        self.window.offset = u64::MAX;
+        self.window.forget();
         let source = &mut self.window.source;
         source.seek(SeekFrom::Start(block.offset))?;
         source.take(block.length.into()).read_to_end(&mut bytes)?;
@@ -371,7 +374,7 @@ impl<R: Read + Seek> Reader<R> {
     /// Whether so much looked like frames and was not that it was made to. Of bytes
     /// at random, one in eight million does.
     fn gave_up(&self) -> bool {
-        self.wasted > (1 << 30) + 16 * self.length
+        self.wasted / 16 > (1 << 26) + self.length
     }
 
     /// Goes on with the next frame after `self.at`, where `error` was found.
@@ -445,16 +448,16 @@ impl<R: Read + Seek> Reader<R> {
         };
         let mut low_sample = self.position(&first);
         let mut high = self.length;
-        if let Some((point, next)) = self.seek_point(sample)? {
-            if let Ok((header, _)) = self.decode_scratch(point.1)? {
+        if let (Some(point), next) = self.seek_points(sample)? {
+            if let Ok((header, _)) = self.decode_scratch(point.offset)? {
                 // Only if it is right.
-                if self.position(&header) == point.0 {
-                    (low_sample, low) = point;
-                    high = next.clamp(low, self.length);
+                if self.position(&header) == point.sample {
+                    (low_sample, low) = (point.sample, point.offset);
+                    high = next.map_or(self.length, |next| next.offset);
                 }
             }
         }
-        while high - low > (CHUNK + 4 * self.size) as u64 && low_sample < sample {
+        while high.saturating_sub(low) > (CHUNK + 4 * self.size) as u64 && low_sample < sample {
             let middle = low + (high - low) / 2;
             match self.find(middle, high)? {
                 Some((at, header)) if self.position(&header) <= sample => {
@@ -502,26 +505,33 @@ impl<R: Read + Seek> Reader<R> {
         decoded
     }
 
-    /// The last seek point up to `sample`, as its sample and offset, and the offset
-    /// of the one after.
-    fn seek_point(&mut self, sample: u64) -> io::Result<Option<((u64, u64), u64)>> {
+    /// The last seek point up to `sample` and the one after, with offsets from the
+    /// start of the file. Points that are not in the file, or not in order, are left
+    /// out.
+    fn seek_points(&mut self, sample: u64) -> io::Result<(Option<SeekPoint>, Option<SeekPoint>)> {
         let mut blocks = self.blocks.iter();
         let Some(&block) = blocks.find(|block| block.kind == BlockKind::SeekTable) else {
-            return Ok(None);
+            return Ok((None, None));
         };
         let table = self.read_block(&block)?;
-        let mut best = None;
-        let mut next = u64::MAX;
-        for point in seek_points(&table) {
-            let offset = self.start.saturating_add(point.offset);
-            if point.sample <= sample {
-                best = Some((point.sample, offset));
-            } else {
-                next = offset;
-                break;
+        let total = self.total().unwrap_or(u64::MAX);
+        let mut best: Option<SeekPoint> = None;
+        for mut point in seek_points(&table) {
+            let offset = self.start.checked_add(point.offset);
+            let Some(offset) = offset.filter(|&offset| offset < self.length) else {
+                continue;
+            };
+            point.offset = offset;
+            let after = |best: SeekPoint| point.sample > best.sample && offset > best.offset;
+            if point.sample >= total || !best.map_or(true, after) {
+                continue;
             }
+            if point.sample > sample {
+                return Ok((best, Some(point)));
+            }
+            best = Some(point);
         }
-        Ok(best.map(|best| (best, next)))
+        Ok((best, None))
     }
 }
 

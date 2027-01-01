@@ -6,7 +6,7 @@ use crate::{crc, Error, FrameHeader, Result, Stereo, StreamInfo};
 
 /// Residuals that are read before the predictor gets them. The two do not depend
 /// on each other, so a CPU that looks ahead works on both at once.
-const PIECE: usize = 32;
+const PIECE: usize = 24;
 
 /// Decodes frames. They do not depend on each other.
 pub struct Decoder {
