@@ -108,6 +108,7 @@ pub struct VideoPlan {
 #[derive(Clone, Copy, Debug)]
 pub enum AudioCodecKind {
     Aac { config: oc_aac::Config },
+    Alac { config: oc_alac::Config },
     Mp3,
 }
 
@@ -187,8 +188,11 @@ enum Kind {
 impl Kind {
     /// By the first twelve bytes of the file.
     fn of(head: &[u8]) -> Result<Kind> {
+        // QuickTime files can do without the first.
+        if let Some(b"ftyp" | b"moov" | b"mdat" | b"wide" | b"free" | b"skip") = head.get(4..8) {
+            return Ok(Kind::Mp4);
+        }
         match head {
-            [_, _, _, _, b'f', b't', b'y', b'p', ..] => Ok(Kind::Mp4),
             [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'A', b'V', b'E', ..] => Ok(Kind::Wav),
             head if oc_mkv::is_mkv(head) => Ok(Kind::Mkv),
             _ => Err(Error::new("unrecognized container (expected MP4, Matroska/WebM or WAV)")),
@@ -287,6 +291,7 @@ fn finish(mut container: Container, container_name: &str) -> Result<Opened> {
         audio: audio.as_ref().map(|plan| crate::AudioInfo {
             codec: match plan.codec {
                 AudioCodecKind::Aac { .. } => "aac".to_string(),
+                AudioCodecKind::Alac { .. } => "alac".to_string(),
                 AudioCodecKind::Mp3 => {
                     if plan.pcm.is_some() {
                         "pcm".to_string()
@@ -462,9 +467,10 @@ fn mp4_audio_plan(mp4: &mut Mp4Container, index: usize) -> Result<AudioPlan> {
     let oti = entry.object_type_indication();
     let is_mp3 = matches!(&entry.fourcc, b".mp3" | b"mp3 ")
         || matches!(oti, Some(0x69) | Some(0x6b));
-    let aac = match entry.audio_specific_config() {
+    let described = match entry.audio_specific_config() {
         _ if is_mp3 => None,
-        Some(asc) => Some(oc_aac::parse_core_config(asc).map_err(audio_error)?),
+        _ if &entry.fourcc == b"alac" => Some(AudioFormat::alac(entry.alac_cookie.as_deref())?),
+        Some(asc) => Some(AudioFormat::aac(oc_aac::parse_core_config(asc).map_err(audio_error)?)?),
         None => {
             let name = fourcc_name(&entry.fourcc);
             return Err(Error::new(format!("unsupported MP4 audio sample entry {name}")));
@@ -475,7 +481,7 @@ fn mp4_audio_plan(mp4: &mut Mp4Container, index: usize) -> Result<AudioPlan> {
         Some(&place) if is_mp3 => mp4.read_sample(place)?,
         _ => Vec::new(),
     };
-    let format = AudioFormat::new(aac, &first)?;
+    let format = described.map_or_else(|| AudioFormat::mp3(&first), Ok)?;
     let rate = format.sample_rate;
 
     let track = &mp4.movie.tracks[index];
@@ -529,17 +535,32 @@ struct AudioFormat {
 }
 
 impl AudioFormat {
-    fn new(aac: Option<oc_aac::Config>, first: &[u8]) -> Result<Self> {
-        if let Some(config) = aac {
-            // Else playback would fail, not just the sound.
-            oc_aac::Decoder::new_core(config).map_err(audio_error)?;
-            return Ok(AudioFormat {
-                codec: AudioCodecKind::Aac { config },
-                sample_rate: config.sample_rate,
-                channels: config.channels,
-                frames_per_sample: 1024,
-            });
+    fn aac(config: oc_aac::Config) -> Result<Self> {
+        // Else playback would fail, not just the sound.
+        oc_aac::Decoder::new_core(config).map_err(audio_error)?;
+        Ok(AudioFormat {
+            codec: AudioCodecKind::Aac { config },
+            sample_rate: config.sample_rate,
+            channels: config.channels,
+            frames_per_sample: 1024,
+        })
+    }
+
+    fn alac(cookie: Option<&[u8]>) -> Result<Self> {
+        let cookie = cookie.ok_or_else(|| Error::new("the ALAC track has no cookie"))?;
+        let config = oc_alac::Config::parse(cookie).map_err(|e| Error::new(format!("ALAC cookie: {e}")))?;
+        if config.sample_rate == 0 {
+            return Err(Error::new("the sound has a sample rate of 0"));
         }
+        Ok(AudioFormat {
+            codec: AudioCodecKind::Alac { config },
+            sample_rate: config.sample_rate,
+            channels: config.channels,
+            frames_per_sample: config.frame_length,
+        })
+    }
+
+    fn mp3(first: &[u8]) -> Result<Self> {
         let header = oc_mp3::header::FrameHeader::parse(first)
             .or_else(|| oc_mp3::next_frame(first, 0).map(|frame| frame.header))
             .ok_or_else(|| Error::new("cannot parse the first MP3 frame header"))?;
@@ -666,11 +687,12 @@ fn mkv_audio_plan(movie: &mut oc_mkv::IndexedMovie, index: usize) -> Result<Audi
     let format = match track.codec_id.as_str() {
         "A_AAC" => {
             let config = oc_aac::parse_core_config(track.codec_private);
-            AudioFormat::new(Some(config.map_err(audio_error)?), &[])?
+            AudioFormat::aac(config.map_err(audio_error)?)?
         }
+        "A_ALAC" => AudioFormat::alac(Some(track.codec_private))?,
         "A_MPEG/L3" => {
             let first = samples.first().ok_or_else(|| Error::new("MP3 track has no samples"))?;
-            AudioFormat::new(None, &movie.read(first.source_index)?)?
+            AudioFormat::mp3(&movie.read(first.source_index)?)?
         }
         other => return Err(Error::new(format!("unsupported Matroska audio codec {other}"))),
     };

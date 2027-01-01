@@ -190,6 +190,7 @@ name = "oc-player"
 version = "0.1.0"
 dependencies = [
  "oc-aac",
+ "oc-alac",
  "oc-codecs",
  "oc-media",
  "oc-mkv",

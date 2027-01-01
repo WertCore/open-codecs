@@ -16,6 +16,8 @@
 //! * Matroska block `discardable` only means "not needed as a reference"; the
 //!   block is still decoded and displayed.
 //!
+//! Sound is AAC, MP3, Apple Lossless or PCM.
+//!
 //! Video decodes on several threads. A picture that cannot be decoded is left
 //! out, and playback goes on; [`Player::lost_pictures`] counts them. Audio is
 //! silent there.
@@ -687,6 +689,8 @@ struct AudioState {
 
 enum AudioDecoder {
     Aac(Box<oc_aac::Decoder>),
+    /// And the samples of a packet before they are floats.
+    Alac(Box<oc_alac::Decoder>, Vec<i32>),
     Mp3(Box<oc_mp3::Decoder>),
 }
 
@@ -697,6 +701,9 @@ impl AudioDecoder {
                 let decoder = oc_aac::Decoder::new_core(config).map_err(|e| Error::new(e.to_string()))?;
                 AudioDecoder::Aac(Box::new(decoder))
             }
+            AudioCodecKind::Alac { config } => {
+                AudioDecoder::Alac(Box::new(oc_alac::Decoder::new(config)), Vec::new())
+            }
             AudioCodecKind::Mp3 => AudioDecoder::Mp3(Box::default()),
         })
     }
@@ -705,6 +712,15 @@ impl AudioDecoder {
     fn decode(&mut self, data: &[u8], out: &mut Vec<f32>) -> bool {
         match self {
             AudioDecoder::Aac(decoder) => decoder.decode_frame(data, out).is_ok(),
+            AudioDecoder::Alac(decoder, samples) => {
+                samples.clear();
+                if decoder.decode_packet(data, samples).is_err() {
+                    return false;
+                }
+                let scale = 1.0 / (1u64 << (decoder.config().bit_depth - 1)) as f32;
+                out.extend(samples.iter().map(|&sample| sample as f32 * scale));
+                true
+            }
             AudioDecoder::Mp3(decoder) => {
                 // MP3 frames may carry ID3 or be concatenated; resync inside
                 // the sample.
@@ -773,8 +789,13 @@ impl AudioState {
         let wanted = self.plan.skip_frames.saturating_add(frames);
         self.wanted_from = self.starts.partition_point(|&start| start <= wanted).saturating_sub(1);
         // Frames overlap with the one before. Those of MP3 also borrow up to
-        // 511 bytes from earlier ones, not counting their headers.
-        let mut start = self.wanted_from.saturating_sub(2);
+        // 511 bytes from earlier ones, not counting their headers. Those of ALAC
+        // stand alone.
+        let before = match self.plan.codec {
+            AudioCodecKind::Alac { .. } => 0,
+            _ => 2,
+        };
+        let mut start = self.wanted_from.saturating_sub(before);
         if matches!(self.plan.codec, AudioCodecKind::Mp3) {
             let mut borrowed = 0;
             while start > 0 && borrowed < 511 {
