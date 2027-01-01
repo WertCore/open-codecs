@@ -428,8 +428,9 @@ beta 4).
 
 **MJPEG decoder. Done.** `crates/oc-mjpeg` is a dependency-free ITU-T
 T.81 baseline and extended sequential decoder: every sampling factor 1 to 4,
-restart markers, several scans, tables shared across frames, with a test
-encoder of its own and committed frames; wired into `oc-codecs` (an
+restart markers, several scans, tables shared across frames or left out,
+interlaced samples, and damaged frames up to the damage and on from the next
+restart marker, with a test encoder of its own and committed frames; wired into `oc-codecs` (an
 `mjpeg` feature the Media Foundation and DirectShow crates forward),
 `ocmjpegdecode` (stills, `.mjpeg` streams, AVI, Matroska, MP4/MOV) and
 `ocprobe`. Refused by name: progressive, lossless, arithmetic, 12-bit,
@@ -437,7 +438,8 @@ four-component and RGB JPEG. The inverse DCT is the rounded sum of A.3.3
 with exact ties, which no oracle is bit-exact with: `tests/mjpeg.ps1` holds
 every sample within one of FFmpeg and libjpeg-turbo, and
 `examples/mjpeg_exact` finds none off the written sum. 1080p: 0.65 s vs
-FFmpeg 1.13 s single-threaded. Next: progressive JPEG and 12-bit if the
+FFmpeg 1.13 s single-threaded on a Windows PC, but 0.58 s vs 0.28 s on an
+Apple M2. Next: vector code, progressive JPEG and 12-bit if the
 registry grows layouts for them.
 
 

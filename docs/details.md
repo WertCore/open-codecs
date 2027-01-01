@@ -54,7 +54,7 @@ These rules are non-negotiable for all current and future codecs.
 | DTS decoder (`oc-dts`) | Core, DTS-ES, XXCH, 96/24 and DTS-HD High Resolution to `f32`, within 4 steps of 24 bits of the reference output on the public samples. DTS-HD Master Audio to integers: 0 differing samples on all public streams, at 48, 96 and 192 kHz. DTS:X decodes as its channel bed. DTS Express is rejected by name. From raw streams, `.dtshd`, WAVE, Matroska, MP4, MPEG-TS and M2TS. Some constants are measured because the standard does not print them; see [DTS and DTS-HD](dts.md) |
 | AAC-LC decoder (`oc-aac`) | Working: AAC-LC, ADTS and `AudioSpecificConfig`, 1024/128-sample frames, PNS/TNS/M-S/intensity stereo, short windows, 5.1/7.1 channel ordering; matches FFmpeg to f32 rounding |
 | Vorbis I decoder (`oc-vorbis`) | Working: dependency-free Vorbis I from the specification: Ogg framing (RFC 3533) with page CRC-32 and `continued`-flag validation, packet reassembly across pages and chained streams, identification/comment/setup headers, Huffman codebooks (including VQ lattice), floor 1 curve synthesis, residue formats 0/1/2 (interleaved and partitioned), channel coupling and inverse coupling, FFT-factored inverse MDCT with Vorbis windows and mixed-block overlap-add (faster than FFmpeg's decoder on a 30 s stereo file: 0.20 s vs 0.72 s), granule-position tail trimming, and Matroska `A_VORBIS` packed headers (`parse_packed_headers`). Bit-exact to f32 rounding vs FFmpeg's libvorbis oracle (correlation 1.000000, max diff ≤ 3.6e-7) on mono, stereo and 3.0/quad/5.0/5.1/6.1/7.1, 8-48 kHz, quality 0-9, silence, clicks, sweeps and noise (`tests/vorbis.ps1`, plus `ocvorbisdecode`, `ocaudio` and `ocprobe`). Floor type 0 (LSP) with a non-zero amplitude, multiplexed Ogg streams and chained streams with different parameters are rejected by name. Channel order is converted from Vorbis stream order to WAVE order (§4.3.9) on output |
-| MJPEG / JPEG decoder (`oc-mjpeg`) | Working: dependency-free ITU-T T.81 baseline (SOF0) and extended sequential (SOF1) DCT with Huffman coding at 8 bits: every sampling factor 1 to 4 for one to three components (4:2:0, 4:2:2, 4:4:4, 4:4:0, 4:1:1 and the rest), interleaved and non-interleaved scans, restart markers (D.2), tables stated once per stream, JFIF/AVI1/Adobe segments; planar output in the coded sampling with no upsampling. The inverse DCT is the rounded sum of A.3.3 with exact ties (see the design notes), so no sample is further than one from FFmpeg or libjpeg-turbo on 4:2:0, 4:2:2, 4:4:4, even and odd sizes, Annex K and optimal Huffman tables, q2 to q31 (`tests/mjpeg.ps1`), and `examples/mjpeg_exact` proves every sample is the written sum. Wired into `oc-codecs` (`mjpeg` feature, Media Foundation and DirectShow forward it), `ocmjpegdecode` (stills, `.mjpeg` streams, AVI `MJPG`, Matroska `V_MJPEG`, MP4/MOV `jpeg` or `mp4v` with object type 0x6C) and `ocprobe`. Progressive, lossless, differential and arithmetic processes, 12-bit samples, four-component and RGB frames, DNL height and JPEG-LS are rejected by name |
+| MJPEG / JPEG decoder (`oc-mjpeg`) | Working: dependency-free ITU-T T.81 baseline (SOF0) and extended sequential (SOF1) DCT with Huffman coding at 8 bits: every sampling factor 1 to 4 for one to three components (4:2:0, 4:2:2, 4:4:4, 4:4:0, 4:1:1 and the rest), interleaved and non-interleaved scans, restart markers (D.2), tables stated once per stream or, as in AVI files, not at all (T.81 K.3), JFIF/AVI1/Adobe segments; the two fields of an interlaced sample woven into one picture; damaged frames as far as they can be decoded, with resynchronisation at restart markers (D.2); planar output in the coded sampling with no upsampling. The inverse DCT is the rounded sum of A.3.3 with exact ties (see the design notes), so no sample is further than one from FFmpeg or libjpeg-turbo on 4:2:0, 4:2:2, 4:4:4, even and odd sizes, Annex K and optimal Huffman tables, q2 to q31 (`tests/mjpeg.ps1`), and `examples/mjpeg_exact` proves every sample is the written sum. Wired into `oc-codecs` (`mjpeg` feature, Media Foundation and DirectShow forward it), `ocmjpegdecode` (stills, `.mjpeg` streams, AVI `MJPG`, Matroska `V_MJPEG`, MP4/MOV `jpeg`, `mjpa` or `mp4v` with object type 0x6C) and `ocprobe`. Progressive, lossless, differential and arithmetic processes, 12-bit samples, four-component and RGB frames, DNL height and JPEG-LS are rejected by name |
 | MP3 decoder (`oc-mp3`) | Working: MPEG-1/2/2.5 Layer III, bit exact vs FFmpeg. Header, side info, scalefactors, Huffman with the bit reservoir, requantisation, M/S and intensity stereo, reordering, alias reduction, long/short IMDCT, polyphase synthesis, and LAME gapless trimming. Also decodes Layer I (384 samples/frame, 4-bit allocation, 6-bit scalefactors) and Layer II (allocation tables B.2a-d and MPEG-2, scfsi scalefactors, grouped 3/5/9-level codes, 36/18 slots): Layer II is bit-exact to f32 rounding on the corpus MP2 stream (correlation 1.000000, max diff 7.45e-7 vs FFmpeg's float decoder); Layer I plain stereo decodes and matches FFmpeg's mp1float on the ISO Layer I test vector (mp1-sample.mp1, 32 kHz stereo): correlation 1.000000, max diff 3.27e-5 (float32 rounding); Joint stereo (intensity stereo above bound) is decoded for both layers: Layer I matches mp1float on the ISO test vector (correlation 1.000000, 48 frames); Layer II matches mp2float on a synthetic joint-stereo stream (correlation 1.000000, max diff 2.3e-5). |
 | Apple Lossless decoder (`oc-alac`) | Working: 16, 20, 24 and 32 bits, 1 to 8 channels, up to 4096 samples in a packet, every header that CoreAudio plays, to exact integers. Equal to the PCM that went into the encoders of CoreAudio and FFmpeg, and to CoreAudio's decoder; NEON and AVX2 for predictors of up to 8 coefficients. From MP4, QuickTime, Matroska and CAF files. See [Apple Lossless](#apple-lossless) |
 | CAF reader (`oc-caf`) | Working: `desc`, `kuki`, `chan` (every layout tag of Core Audio, bitmaps and descriptions), `pakt` (with priming and remainder frames) and `data`, also of unknown size or cut off; other chunks are skipped. `ocaudio` decodes Apple Lossless and PCM from it |
@@ -884,13 +884,19 @@ The same stream muxed into AVI, Matroska, MP4 and MOV must decode to the
 bytes the raw stream gives, one and four threads must agree, `ocprobe` must
 list the stream, every refused feature must be refused by name through the
 tool, and `examples/mjpeg_exact` must find no sample off the written sum on
-81 frames. With Pillow installed, libjpeg-turbo codes and decodes a few
+83 frames. With Pillow installed, libjpeg-turbo codes and decodes a few
 frames as a second oracle (`tests/mjpeg_pil.py`): odd 4:2:0, greyscale, and
 a progressive frame. The frames `examples/mjpeg_gen` writes (greyscale,
 4:4:0, 4:1:1, restart markers with and without them, three scans, shared
 tables, AVI1, Adobe, one per refused feature) are committed under
 `crates/oc-mjpeg/tests` with golden and FFmpeg outputs, and `cargo test -p
 oc-mjpeg` holds the decoder to them and to a test encoder of its own.
+`tests/streams.rs` there covers what a still does not have: samples of two
+fields, tables that later frames use, lost and repeated restart intervals,
+and thousands of mutated frames. Public capture files were compared by hand
+with FFmpeg (QuickTime Motion JPEG A, xawtv, lavrec, Pegasus, cameras): no
+sample is off by more than one, but for the order of fields in AVI files,
+below.
 
 ## Design notes
 
@@ -1119,8 +1125,25 @@ error would not pass it. Speed, 1080p x 100 frames coded by FFmpeg at q3,
 paired runs, minimum wall time of 5, Windows: 1 thread 0.65 s vs FFmpeg
 1.13 s; 4 threads 0.21 s vs 1.02 s; 8 threads 0.15 s vs 1.08 s (FFmpeg's
 MJPEG decoder does not spread one frame over threads). About 92% of the
-blocks of that stream carry a DC coefficient alone.
+blocks of that stream carry a DC coefficient alone. On an Apple M2, with
+other programs running, minimum wall time of 7: 1 thread 0.58 s vs FFmpeg
+0.28 s, 8 threads 0.16 s vs 0.38 s; 60 frames with fine noise everywhere,
+0.68 s vs 0.25 s and 0.17 s vs 0.30 s. This decoder has no
+vector code yet.
 
+**MJPEG: which field has the first line.** The OpenDML AVI extensions
+(chapter 7) number the two images of an interlaced chunk 1 and 2, and their
+table of a 525-line signal starts the first field at line 20 and the second
+at 283, half a line lower. So the image with polarity 1 has the lines 0, 2
+and so on. FFmpeg ignores the polarity, and puts the first image on the
+lines 1, 3 and so on if the format block of the AVI file ends after 40
+bytes. In five public files, how well neighbouring lines fit says which is
+right: three have a longer block, and there both agree; one has the short
+block and the order of the specification (lavrec); one has the short block
+and the other order (`mjpeg_field_order.avi` of FATE). Nothing in the file
+tells these two apart, so the specification decides, and
+`ocmjpegdecode --swap-fields` is for the rest. QuickTime files say it in
+their `fiel` box, which is used.
 
 ## Known gaps
 **MJPEG decodes baseline and extended sequential only, and to 8 bits.**
@@ -1129,8 +1152,9 @@ Progressive JPEG, lossless and differential processes, arithmetic coding,
 only a DNL marker gives and JPEG-LS are refused by name. Sampling the frame
 layout of `oc-media` cannot name (4:1:1, 4x4, a component finer than the
 MCU grid) and two-component frames are decoded by `oc-mjpeg` and refused at
-the registry's frame. The AVI1 flipped flag and field sizes are read and
-not acted on, as by FFmpeg's decoder. The samples are the rounded sum of
+the registry's frame. Motion JPEG B of QuickTime (`mjpb`), which has no
+markers, is not read. Whether an AVI file has the lower field first is not
+known from the file (design notes). The samples are the rounded sum of
 the specification, within one of every other decoder's; see the design
 notes for why bit-exactness with an oracle is not available here.
 
