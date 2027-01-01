@@ -4,6 +4,7 @@
 #[macro_use]
 mod cpu;
 mod celt;
+mod comments;
 mod decoder;
 mod head;
 mod math;
@@ -15,6 +16,7 @@ mod ts;
 
 use std::fmt;
 
+pub use comments::Loudness;
 pub use decoder::Decoder;
 pub use head::{is_head, Head};
 pub use packet::{samples, Bandwidth, Mode, Packet, Toc, MOST_SAMPLES};

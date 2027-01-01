@@ -147,11 +147,13 @@ fn decode(file: &[u8], threads: usize) -> Outcome {
             OUTPUT.fetch_max(size * 1000 / (file.len() + 10_000), Relaxed);
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
             let mut frames = 0;
-            for (number, output) in parts.iter().enumerate() {
+            for output in &parts {
                 let wave = oc_wav::Index::open(&mut Cursor::new(output)).expect("a WAVE file");
-                // Later parts have others, and FLAC frames than the container says.
+                // A later format can be the first that is heard.
                 let same = wave.channels as usize == track.channels;
-                assert!(same || number > 0 || track.codec.name().starts_with("FLAC"));
+                let changes = ["FLAC", "MP", "Opus", "Vorbis"];
+                let name = track.codec.name();
+                assert!(same || changes.iter().any(|codec| name.starts_with(codec)));
                 let frame = wave.format.bytes() * wave.channels as usize;
                 assert_eq!(wave.data.1 % frame as u64, 0);
                 frames += wave.data.1 / frame as u64;

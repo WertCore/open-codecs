@@ -33,7 +33,7 @@ fn path(name: &str) -> PathBuf {
 }
 
 /// What a file becomes, and the samples of each part.
-fn play_file(name: &str, file: Vec<u8>) -> Result<(Played, Vec<Vec<f32>>), String> {
+pub(super) fn play_file(name: &str, file: Vec<u8>) -> Result<(Played, Vec<Vec<f32>>), String> {
     let track = open(Box::new(Cursor::new(file)))?;
     play_track(name, track.ok_or("no codec that is known")?)
 }
@@ -218,15 +218,14 @@ fn access_units_and_their_trims() {
     let units: Vec<_> = units.collect();
     let (_, expected) = play_file("as_ogg", STEREO.to_vec()).unwrap();
     let mut together = movie(&[2], vec![units.concat()]);
-    let (played, parts) = play_track("units", ts(&mut together).unwrap().unwrap()).unwrap();
+    let (played, parts) = play_track("units", ts(&mut together, 256).unwrap()).unwrap();
     assert!(played.is_whole());
     assert_eq!(parts, expected);
 
     // A unit that is cut off is silence of the length of the one before.
     let mut cut = units.clone();
     cut[5].truncate(20);
-    let (played, parts) =
-        play_track("cut", ts(&mut movie(&[2], cut)).unwrap().unwrap()).unwrap();
+    let (played, parts) = play_track("cut", ts(&mut movie(&[2], cut), 256).unwrap()).unwrap();
     assert_eq!((played.damaged, parts[0].len()), (1, 2 * FRAMES));
 }
 
@@ -236,7 +235,7 @@ fn much_sound_in_a_small_file_is_not_held() {
     let config = [&[0x81, 255, 255][..], &[0; 33]].concat();
     let silence = vec![0x0B, 6];
     let mut large = movie(&config, vec![silence.clone(); 2000]);
-    let mut track = ts(&mut large).unwrap().unwrap();
+    let mut track = ts(&mut large, 256).unwrap();
     assert_eq!((track.channels, track.length), (255, Some(2000 * 5760)));
     // Known before anything is written.
     let path = path("large");
@@ -288,5 +287,32 @@ fn any_damage() {
             assert!(frames < 30 * 48_000, "{frames}");
             assert!(parts.iter().flatten().all(|sample| sample.is_finite()));
         }
+    }
+}
+
+#[test]
+fn as_loud_as_the_tags_say() {
+    use super::Codec;
+    use oc_opus::Loudness;
+
+    let comments = b"OpusTags\0\0\0\0\x01\0\0\0\x15\0\0\0R128_TRACK_GAIN=-1541";
+    let segments = [comments.len() as u8];
+    let mut file = pages(STEREO);
+    (file[1].segments, file[1].data) = (&segments, comments);
+    let file: Vec<u8> = file.iter().flat_map(|page| page.to_bytes()).collect();
+    let play = |name, loudness| {
+        let mut track = open(Box::new(Cursor::new(file.clone()))).unwrap().unwrap();
+        if let (Codec::Opus(opus), Some(loudness)) = (&mut track.codec, loudness) {
+            opus.set_loudness(loudness);
+        }
+        play_track(name, track).unwrap().1.remove(0)
+    };
+    let (_, expected) = play_file("loud", STEREO.to_vec()).unwrap();
+    assert_eq!(play("loud_not", None), expected[0]);
+    // There is none for the album.
+    let album = play("loud_album", Some(Loudness::Album));
+    assert_eq!(play("loud_track", Some(Loudness::Track)), album);
+    for (&quiet, &sample) in album.iter().zip(&expected[0]) {
+        assert!((quiet - sample * 0.500_03).abs() < 1e-5);
     }
 }

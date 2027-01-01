@@ -177,7 +177,7 @@ impl WaveFile {
 }
 
 /// STREAMINFO and the speakers in a `WAVEFORMATEX` of FLAC.
-fn wave_format(format: &[u8]) -> Option<(Option<StreamInfo>, Option<u32>)> {
+pub fn wave_format(format: &[u8]) -> Option<(Option<StreamInfo>, Option<u32>)> {
     let short = |at: usize| Some(u16::from_le_bytes([*format.get(at)?, *format.get(at + 1)?]));
     let tag = short(0)?;
     // Extensible ones have the speakers, and the tag in an identifier.
@@ -194,37 +194,21 @@ fn wave_format(format: &[u8]) -> Option<(Option<StreamInfo>, Option<u32>)> {
     Some((info, mask.filter(|&mask| mask != 0)))
 }
 
-/// The FLAC track of an AVI file. `None` if the sound of it is something else.
-pub fn avi(mut source: Box<dyn Source>) -> Result<Option<Track>, String> {
-    let mut file = Vec::new();
-    source.read_to_end(&mut file).map_err(failed)?;
-    let Ok(movie) = oc_avi::Movie::open(&file) else {
-        return Ok(None);
-    };
-    let Some(found) = movie.audio_track() else {
-        return Ok(None);
-    };
-    let Some((_, mask)) = wave_format(found.format) else {
-        return Ok(None);
-    };
-    let index = movie.track_index(found.number).unwrap_or(0);
-    let start = file.as_ptr() as usize;
-    let places = movie.track_samples(index).map(|sample| Place {
-        // Samples are parts of the file.
-        offset: (sample.data.as_ptr() as usize - start) as u64,
-        size: sample.data.len() as u32,
-        frames: 0,
-        trim: 0,
-    });
-    let info = found.extradata.len().checked_sub(StreamInfo::LENGTH);
-    let info = info.map_or(&[][..], |at| &found.extradata[at..]);
-    let places: Vec<Place> = places.filter(|place| place.size > 0).collect();
+/// The chunks of an AVI file, which has STREAMINFO at the end of `extradata`.
+pub fn avi(
+    extradata: &[u8],
+    mask: Option<u32>,
+    source: Box<dyn Source>,
+    places: Vec<Place>,
+) -> Result<Track, String> {
+    let info = extradata.len().checked_sub(StreamInfo::LENGTH);
+    let info = info.map_or(&[][..], |at| &extradata[at..]);
     let mut track = packets(info, "AVI", source, places)?;
     if let (Some(mask), Codec::Flac(flac)) = (mask, &mut track.codec) {
         flac.format.mask = speakers(Some(mask), track.channels);
         track.mask = flac.format.mask;
     }
-    Ok(Some(track))
+    Ok(track)
 }
 
 /// The mapping of FLAC to Ogg (RFC 9639, 10.1): a first packet with this, the

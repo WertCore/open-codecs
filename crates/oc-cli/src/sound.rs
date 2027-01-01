@@ -2,6 +2,8 @@
 //! by packet and writes a WAVE file, all without having either in memory.
 
 pub(crate) mod flac;
+mod joined;
+mod mpeg;
 mod opus;
 mod output;
 mod packets;
@@ -16,8 +18,9 @@ pub use output::part_path;
 use output::{Format, Writer};
 use packets::Packets;
 pub use packets::Source;
-pub use opus::ts as opus_in_ts;
-pub use track::{open, open_dts, open_with, probe_dts, Codec, DtsFile, Track};
+pub use track::{open, open_with, probe_dts, Codec, DtsFile, Track};
+
+const TOO_LARGE: &str = "the packets of the track are larger than the file";
 
 /// What became of a file.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -251,6 +254,8 @@ impl Track {
     }
 }
 
+#[cfg(test)]
+mod mpeg_tests;
 #[cfg(test)]
 mod ogg_tests;
 #[cfg(test)]

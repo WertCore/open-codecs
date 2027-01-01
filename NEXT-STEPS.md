@@ -380,7 +380,7 @@ they are there; `ocaudio` puts silence where a packet is damaged, says so and en
 exit code 3. It reads these files packet by packet. `ocaudio` writes a WAVE file of the stream's depth and
 `ocprobe` lists the format; `tests/alac.ps1` is the oracle test. On one thread of an M2
 it takes 57 to 76 % of the time of CoreAudio and 37 to 43 % of FFmpeg's
-(`docs/details.md`). Open: speed on a real x86_64 CPU, the player, and `ocaudio` reading MP3,
+(`docs/details.md`). Open: speed on a real x86_64 CPU, the player, and `ocaudio` reading
 AVI and MPEG-TS packet by packet.
 
 **Opus and Ogg. Done.** `crates/oc-opus` is a dependency-free decoder for all of RFC 6716

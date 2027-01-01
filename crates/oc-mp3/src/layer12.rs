@@ -3,8 +3,7 @@
 //! Layers I and II carry no side information and no bit reservoir: the
 //! allocation, scalefactors and samples of a frame follow the header
 //! directly.  Both feed the same 32 subband polyphase synthesis filterbank
-//! as Layer III, with 12 time slots per frame for Layer I and 36 (MPEG-1) or
-//! 18 (MPEG-2/2.5) for Layer II.
+//! as Layer III, with 12 time slots per frame for Layer I and 36 for Layer II.
 
 use crate::bitreader::BitReader;
 use crate::header::{FrameHeader, Layer, Version};

@@ -70,6 +70,15 @@ pub struct Packets {
     given: u64,
 }
 
+/// See [`Packets::position`].
+pub struct Position {
+    kind: Kind,
+    at: u64,
+    given: u64,
+    missing: u64,
+    left_out: bool,
+}
+
 enum Kind {
     Places(std::vec::IntoIter<Place>),
     /// Pieces of one size and one length from here on, and how many bytes.
@@ -171,14 +180,35 @@ impl Packets {
         Ok(packets)
     }
 
-    /// Shows up to `count` packets to `look`, and stays where it was. Shows none
-    /// if it could not go back.
+    /// Where the next packet is, to come back to it. `None` if that cannot be.
+    pub fn position(&self) -> Option<Position> {
+        Some(Position {
+            kind: self.kind.again()?,
+            at: self.at,
+            given: self.given,
+            missing: self.missing,
+            left_out: self.left_out,
+        })
+    }
+
+    pub fn return_to(&mut self, position: &Position) -> io::Result<()> {
+        if let Some(kind) = position.kind.again() {
+            self.kind = kind;
+        }
+        self.given = position.given;
+        (self.missing, self.left_out) = (position.missing, position.left_out);
+        match position.at {
+            u64::MAX => Ok(()),
+            at => self.go_to(at),
+        }
+    }
+
+    /// Shows up to `count` packets to `look`, and stays where it was. Shows none if it
+    /// could not go back.
     pub fn peek(&mut self, count: usize, mut look: impl FnMut(&[u8])) -> Result<(), String> {
-        let Some(kind) = self.kind.again() else {
+        let Some(position) = self.position() else {
             return Ok(());
         };
-        let (at, given) = (self.at, self.given);
-        let (missing, left_out) = (self.missing, self.left_out);
         let mut packet = Vec::new();
         for _ in 0..count {
             if self.next(&mut packet)?.is_none() {
@@ -188,13 +218,8 @@ impl Packets {
                 look(&packet);
             }
         }
-        (self.kind, self.missing, self.left_out) = (kind, missing, left_out);
-        self.given = given;
-        if at != u64::MAX {
-            self.go_to(at)
-                .map_err(|error| format!("reading: {error}"))?;
-        }
-        Ok(())
+        self.return_to(&position)
+            .map_err(|error| format!("reading: {error}"))
     }
 
     pub fn in_a_row(source: Box<dyn Source>, start: u64, end: u64) -> io::Result<Packets> {
@@ -225,8 +250,14 @@ impl Packets {
             let Some(&place) = places.as_slice().first() else {
                 break;
             };
-            let is_plain = self.unpack.as_ref().map_or(true, |unpack| unpack.is_plain());
-            let at_header = self.headers.front().is_some_and(|header| header.0 <= self.given);
+            let is_plain = self
+                .unpack
+                .as_ref()
+                .map_or(true, |unpack| unpack.is_plain());
+            let at_header = self
+                .headers
+                .front()
+                .is_some_and(|header| header.0 <= self.given);
             if !is_plain || at_header || place.trim != 0 {
                 break;
             }
@@ -252,16 +283,24 @@ impl Packets {
         }
     }
 
-    /// How many there are, if they are in a list, and the sum of their sizes.
-    pub fn totals(&self) -> Option<(u64, u64)> {
+    /// How many there are, if they are in a list.
+    pub fn count(&self) -> Option<u64> {
         match &self.kind {
-            Kind::Places(places) => {
-                let places = places.as_slice();
-                let bytes = places.iter().map(|place| u64::from(place.size)).sum();
-                Some((places.len() as u64, bytes))
-            }
+            Kind::Places(places) => Some(places.as_slice().len() as u64),
             _ => None,
         }
+    }
+
+    /// Whether a list names the same bytes over and over, as that of an MP4 file could.
+    /// A small file would hold endless sound.
+    pub fn are_larger_than_the_file(&mut self) -> io::Result<bool> {
+        let Kind::Places(places) = &self.kind else {
+            return Ok(false);
+        };
+        let places = places.as_slice().iter();
+        let size: u64 = places.map(|place| u64::from(place.size)).sum();
+        self.at = u64::MAX;
+        Ok(size > self.source.seek(SeekFrom::End(0))?)
     }
 
     fn go_to(&mut self, offset: u64) -> io::Result<()> {
@@ -293,8 +332,12 @@ impl Packets {
             .map_err(|error| format!("reading: {error}"))
     }
 
-    fn advance(&mut self, packet: &mut Vec<u8>) -> io::Result<Option<Option<u32>>> {
-        if self.headers.front().is_some_and(|header| header.0 <= self.given) {
+    pub(super) fn advance(&mut self, packet: &mut Vec<u8>) -> io::Result<Option<Option<u32>>> {
+        if self
+            .headers
+            .front()
+            .is_some_and(|header| header.0 <= self.given)
+        {
             if let Some((_, header, unpack)) = self.headers.pop_front() {
                 self.unpack = unpack;
                 self.trim = 0;

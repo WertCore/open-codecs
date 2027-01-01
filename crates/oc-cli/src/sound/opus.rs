@@ -4,7 +4,7 @@ use std::cell::Cell;
 use std::io;
 use std::rc::Rc;
 
-use oc_opus::{AccessUnit, Decoder, Head, MOST_SAMPLES};
+use oc_opus::{AccessUnit, Decoder, Head, Loudness, MOST_SAMPLES};
 
 use super::output::{Format, Writer};
 use super::packets::{Finder, Found, Packets, Source};
@@ -35,6 +35,10 @@ pub struct Opus {
     headers: u32,
     skip: usize,
     position: Option<i64>,
+    /// What the sound is to be as loud as, and the gain in 1/256 dB that the first
+    /// stream has for that.
+    loudness: Option<Loudness>,
+    gain: Option<i16>,
     decoded: Vec<f32>,
 }
 
@@ -71,6 +75,8 @@ pub fn track(head: Head, container: &'static str, packets: Packets) -> Track {
             headers: 0,
             skip: 0,
             position: None,
+            loudness: None,
+            gain: None,
             decoded: Vec::new(),
         })),
         container,
@@ -154,17 +160,11 @@ impl Finder for Units {
     }
 }
 
-/// The first sound of a transport stream, if it is Opus. Its packets are in memory
-/// already, and are taken out of `movie`.
-pub fn ts(movie: &mut oc_ts::Movie) -> Result<Option<Track>, String> {
-    let pid = movie.audio_track().map(|track| track.pid);
-    let Some(index) = pid.and_then(|pid| movie.track_index(pid)) else {
-        return Ok(None);
-    };
-    let of_track = movie.tracks.get(index);
-    let Some(found) = of_track.filter(|track| track.codec == oc_ts::Codec::Opus) else {
-        return Ok(None);
-    };
+/// The Opus track `pid` of a transport stream. Its packets are in memory already, and
+/// are taken out of `movie`.
+pub fn ts(movie: &mut oc_ts::Movie, pid: u16) -> Result<Track, String> {
+    let index = movie.track_index(pid).ok_or("no such track")?;
+    let found = &movie.tracks[index];
     let head = Head::parse_descriptors(&found.descriptors).map_err(|error| error.to_string())?;
     let samples = std::mem::take(&mut movie.samples);
     let packets: Vec<_> = samples.into_iter().filter(|s| s.track == index).collect();
@@ -181,12 +181,34 @@ pub fn ts(movie: &mut oc_ts::Movie) -> Result<Option<Track>, String> {
     if let Codec::Opus(opus) = &mut track.codec {
         opus.start_trim = Some(start_trim);
     }
-    Ok(Some(track))
+    Ok(track)
 }
 
 impl Opus {
     pub fn head(&self) -> &Head {
         self.decoder.head()
+    }
+
+    /// Makes use of the R128 gains in the comments of Ogg files. Without one of the
+    /// album that of the track counts.
+    pub fn set_loudness(&mut self, loudness: Loudness) {
+        self.loudness = Some(loudness);
+    }
+
+    /// The gain in dB that was found after [`Opus::set_loudness`].
+    pub fn found_gain(&self) -> Option<f32> {
+        self.gain.map(|gain| f32::from(gain) / 256.0)
+    }
+
+    fn comments(&mut self, packet: &[u8]) {
+        let Some(loudness) = self.loudness else {
+            return;
+        };
+        let gain = loudness.gain(packet);
+        if let Some(gain) = gain.or_else(|| Loudness::Track.gain(packet)) {
+            self.decoder.add_gain(gain);
+            self.gain.get_or_insert(gain);
+        }
     }
 
     /// Decodes all packets. Streams with other channels go to files of their own.
@@ -251,8 +273,8 @@ impl Opus {
             return self.start(packet, note);
         }
         if self.headers > 0 {
-            // The comments.
             self.headers -= 1;
+            self.comments(packet);
             return Ok(());
         }
         // Where this packet belongs. The last page may end in the middle of it, which

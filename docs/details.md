@@ -55,7 +55,7 @@ These rules are non-negotiable for all current and future codecs.
 | AAC-LC decoder (`oc-aac`) | Working: AAC-LC, ADTS and `AudioSpecificConfig`, 1024/128-sample frames, PNS/TNS/M-S/intensity stereo, short windows, 5.1/7.1 channel ordering; matches FFmpeg to f32 rounding |
 | Vorbis I decoder (`oc-vorbis`) | Working: dependency-free Vorbis I from the specification: Ogg framing (RFC 3533) with page CRC-32 and `continued`-flag validation, packet reassembly across pages and chained streams, identification/comment/setup headers, Huffman codebooks (including VQ lattice), floor 1 curve synthesis, residue formats 0/1/2 (interleaved and partitioned), channel coupling and inverse coupling, FFT-factored inverse MDCT with Vorbis windows and mixed-block overlap-add (faster than FFmpeg's decoder on a 30 s stereo file: 0.20 s vs 0.72 s), granule-position tail trimming, and Matroska `A_VORBIS` packed headers (`parse_packed_headers`). Bit-exact to f32 rounding vs FFmpeg's libvorbis oracle (correlation 1.000000, max diff ≤ 3.6e-7) on mono, stereo and 3.0/quad/5.0/5.1/6.1/7.1, 8-48 kHz, quality 0-9, silence, clicks, sweeps and noise (`tests/vorbis.ps1`, plus `ocvorbisdecode`, `ocaudio` and `ocprobe`). Floor type 0 (LSP) with a non-zero amplitude is rejected by name; so are, by `oc_vorbis::decode_ogg` and `ocvorbisdecode`, multiplexed Ogg streams and chained streams with different parameters, which `ocaudio` plays. Channel order is converted from Vorbis stream order to WAVE order (§4.3.9) on output |
 | MJPEG / JPEG decoder (`oc-mjpeg`) | Working: dependency-free ITU-T T.81 baseline (SOF0) and extended sequential (SOF1) DCT with Huffman coding at 8 bits: every sampling factor 1 to 4 for one to three components (4:2:0, 4:2:2, 4:4:4, 4:4:0, 4:1:1 and the rest), interleaved and non-interleaved scans, restart markers (D.2), tables stated once per stream or, as in AVI files, not at all (T.81 K.3), JFIF/AVI1/Adobe segments; the two fields of an interlaced sample woven into one picture; damaged frames as far as they can be decoded, with resynchronisation at restart markers (D.2); planar output in the coded sampling with no upsampling. The inverse DCT is the rounded sum of A.3.3 with exact ties (see the design notes), so no sample is further than one from FFmpeg or libjpeg-turbo on 4:2:0, 4:2:2, 4:4:4, even and odd sizes, Annex K and optimal Huffman tables, q2 to q31 (`tests/mjpeg.ps1`), and `examples/mjpeg_exact` proves every sample is the written sum. Wired into `oc-codecs` (`mjpeg` feature, Media Foundation and DirectShow forward it), `ocmjpegdecode` (stills, `.mjpeg` streams, AVI `MJPG`, Matroska `V_MJPEG`, MP4/MOV `jpeg`, `mjpa` or `mp4v` with object type 0x6C) and `ocprobe`. Progressive, lossless, differential and arithmetic processes, 12-bit samples, four-component and RGB frames, DNL height and JPEG-LS are rejected by name |
-| MP3 decoder (`oc-mp3`) | Working: MPEG-1/2/2.5 Layer III, bit exact vs FFmpeg. Header, side info, scalefactors, Huffman with the bit reservoir, requantisation, M/S and intensity stereo, reordering, alias reduction, long/short IMDCT, polyphase synthesis, and LAME gapless trimming. Also decodes Layer I (384 samples/frame, 4-bit allocation, 6-bit scalefactors) and Layer II (allocation tables B.2a-d and MPEG-2, scfsi scalefactors, grouped 3/5/9-level codes, 36/18 slots): Layer II is bit-exact to f32 rounding on the corpus MP2 stream (correlation 1.000000, max diff 7.45e-7 vs FFmpeg's float decoder); Layer I plain stereo decodes and matches FFmpeg's mp1float on the ISO Layer I test vector (mp1-sample.mp1, 32 kHz stereo): correlation 1.000000, max diff 3.27e-5 (float32 rounding); Joint stereo (intensity stereo above bound) is decoded for both layers: Layer I matches mp1float on the ISO test vector (correlation 1.000000, 48 frames); Layer II matches mp2float on a synthetic joint-stereo stream (correlation 1.000000, max diff 2.3e-5). |
+| MP3 decoder (`oc-mp3`) | Working: MPEG-1/2/2.5 Layer III, bit exact vs FFmpeg. Header, side info, scalefactors, Huffman with the bit reservoir, requantisation, M/S and intensity stereo, reordering, alias reduction, long/short IMDCT, polyphase synthesis, and LAME gapless trimming. Also decodes Layer I (384 samples/frame, 4-bit allocation, 6-bit scalefactors) and Layer II (1152 samples/frame at all rates, allocation tables B.2a-d and MPEG-2, scfsi scalefactors, grouped 3/5/9-level codes, 36 slots): Layer II is bit-exact to f32 rounding on the corpus MP2 stream (correlation 1.000000, max diff 7.45e-7 vs FFmpeg's float decoder); Layer I plain stereo decodes and matches FFmpeg's mp1float on the ISO Layer I test vector (mp1-sample.mp1, 32 kHz stereo): correlation 1.000000, max diff 3.27e-5 (float32 rounding); Joint stereo (intensity stereo above bound) is decoded for both layers: Layer I matches mp1float on the ISO test vector (correlation 1.000000, 48 frames); Layer II matches mp2float on a synthetic joint-stereo stream (correlation 1.000000, max diff 2.3e-5). |
 | Apple Lossless decoder (`oc-alac`) | Working: 16, 20, 24 and 32 bits, 1 to 8 channels, up to 4096 samples in a packet, every header that CoreAudio plays, to exact integers. Equal to the PCM that went into the encoders of CoreAudio and FFmpeg, and to CoreAudio's decoder; NEON and AVX2 for predictors of up to 8 coefficients. From MP4, QuickTime, Matroska and CAF files. See [Apple Lossless](#apple-lossless) |
 | FLAC decoder (`oc-flac`) | Working: everything in RFC 9639: 4 to 32 bits, 1 to 8 channels, blocks of any size, all subframes, stereo modes and residual codings, all metadata blocks, both checksums and the MD5 of the samples; and what older files have: sample numbers without the bit that says so, predictors that shift to the left, Ogg without a mapping. Resynchronisation after damage, seeking with a seek table or by search; NEON and AVX2. From FLAC files and Ogg, MP4, Matroska, CAF, WAVE and AVI. See [FLAC](#flac) |
 | Opus decoder (`oc-opus`) | Working: everything in RFC 6716 with RFC 8251, in our own structure: SILK, CELT and hybrid, 2.5 to 120 ms, changes of mode with and without redundancy, DTX, concealment, in-band FEC, one or two output channels. Identification headers of RFC 7845 and RFC 8486 with up to 255 channels, pre-skip, output gain and end trimming. The 12 official vectors pass with both reference outputs, and with the right final range for every packet. See [Opus](#opus) |
@@ -597,16 +597,21 @@ reconstruction, so `ns/bin` is only meaningful alongside the other stages.
 
 ## Audio and still images
 
-`ocaudio` decodes AAC (ADTS, or the AAC track of an MP4/M4A), MP3, Vorbis
-(Ogg or a Matroska `A_VORBIS` track), Opus (Ogg, MP4, Matroska, MPEG-TS, CAF),
-Apple Lossless (MP4, QuickTime, Matroska, CAF)
-and PCM in WAVE and CAF files, and `ocheic` decodes HEIF/HEIC stills. All are
+`ocaudio` decodes AAC and MPEG audio of Layers I to III (raw, MP4, Matroska, AVI,
+MPEG-TS), Vorbis (Ogg, Matroska), Opus (Ogg, MP4, Matroska, MPEG-TS, CAF), FLAC and
+DTS (see below), Apple Lossless (MP4, QuickTime, Matroska, CAF)
+and PCM in WAVE, AVI and CAF files, and `ocheic` decodes HEIF/HEIC stills. All are
 dependency-free and use the same decoder crates the registry and the native player use.
 
-AAC, Apple Lossless, DTS, Opus, Vorbis and PCM are read packet by packet, so
-the memory does not grow with the audio but for the list of packets. MP3, and
-anything in AVI or MPEG-TS, is read whole; the sound of Opus in MPEG-TS is still written
-packet by packet.
+Every codec is read, decoded and written packet by packet, so the memory does not grow
+with the audio but for the list of packets. Of the containers, AVI and MPEG-TS still are
+loaded whole to find the packets.
+
+MPEG audio has no list and no length, so `ocaudio` looks through it once before it
+decodes. Then it knows how long the sound is without the delay and padding of the encoder,
+and that the file is MPEG audio at all: any two bytes can look like the start of a frame.
+A frame whose data was in frames that are missing is silence of its length. MP4 files play
+from where their edit list says.
 
 Streams that follow each other in an Ogg file are one output, other streams between their
 pages are left out. A WAVE file has one format, so if a later stream has other channels or
@@ -635,6 +640,7 @@ ocaudio input.dts output.wav --core   # only the core
 ocaudio input.m4a output.f32 --raw    # MP4 audio, our own demuxer
 ocaudio input.ogg output.f32 --raw    # Ogg/Vorbis (or Matroska A_VORBIS)
 ocaudio input.opus output.wav         # Opus, always at 48 kHz
+ocaudio input.opus output.wav --r128 track   # as loud as its R128 tag says (or album)
 ocaudio input.wav output.wav          # container/transcode check
 ocaudio lossless.m4a output.wav       # ALAC: WAVE of the same bit depth, every sample exact
 ocaudio input.flac output.wav         # FLAC, the same; says whether the MD5 of the file is right
@@ -731,8 +737,10 @@ What it was checked against, all with the same packets:
 | ARM with NEON, x86_64 with AVX2 and without | the same bits |
 
 Encoders were libopus at 10 to 510 kbit/s with frames of 2.5 to 120 ms, FFmpeg's own, and
-CoreAudio's; 1 to 8 channels, mapping families 0, 1, 2 and 255. No encoder here writes
-family 3, so its matrix is only tested against the RFC. FFmpeg's wrapper of libopus puts
+CoreAudio's; 1 to 8 channels, mapping families 0, 1, 2 and 255. No encoder or other
+decoder here knows family 3, so a file was made of two stereo and one mono stream of
+libopus and a matrix of random numbers: the output is that matrix times what libopus
+decodes of each stream, to 1.2e-7. FFmpeg's wrapper of libopus puts
 the channels of family 255 in the order of Vorbis; ours stay in the order of the file, as
 in FFmpeg's own decoder.
 
@@ -1382,7 +1390,7 @@ Features that currently return `Unsupported` rather than decoding wrongly:
   filter open and ours is another one (the error is 48 dB below the sound); the integers
   before it are equal. Of MPEG-TS the draft for Opus is followed, which has no final
   version. Opus in CAF has one or two channels, as CoreAudio writes no more and there is no
-  description. The R128 tags are not applied, only the output gain
+  description, and FFmpeg refuses them by name. The R128 tags of Ogg files count only with `--r128`
 * AAC: SBR/parametric stereo, coupling channels, 960-frame AAC, and the
   Main/LTP/SSR object types; channel layouts above 7.1 and PCE-defined layouts
 * HEIF: Brotli/zlib/deflate generic compression, `uncC` block packing,
@@ -1414,7 +1422,9 @@ Features that currently return `Unsupported` rather than decoding wrongly:
 * Matroska: tracks that are encrypted or packed with bzlib or lzo1x are an error by name;
   the other tracks of such a file play. RFC 9559 advises against the latter two. A
   frame can unpack to 64 MB, and those of a file to 1 GB and 16 times its length
-* `ocaudio` reads the whole file of MP3, Ogg, AVI and MPEG-TS
+* `ocaudio` loads AVI and MPEG-TS files whole
+* MPEG audio (`oc-mp3`): frames in free format, whose header does not say a bit rate, are
+  not found
 * VP8 (`oc-vp8`): reserved bitstream versions 4–7, experimental bitstreams
   (`experimental` flag set) and coded frames over 2^26 samples are rejected by
   name; frames that refer to a missing or damaged reference are reported as

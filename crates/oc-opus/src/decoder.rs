@@ -11,11 +11,17 @@ pub struct Decoder {
     head: Head,
     /// First those with two channels.
     streams: Vec<StreamDecoder>,
-    gain: f32,
+    /// What all samples are multiplied with, if it is not 1.
+    gain: Option<f32>,
     /// The samples of each stream, for more than one of them.
     parts: Vec<Vec<f32>>,
     /// Those of the last packet, per channel.
     last: usize,
+}
+
+/// 10^(gain / (20 * 256)), or nothing for no gain.
+fn factor(gain: i32) -> Option<f32> {
+    (gain != 0).then(|| exp2(gain as f32 * (std::f32::consts::LOG2_10 / 5120.0)))
 }
 
 impl Decoder {
@@ -25,8 +31,7 @@ impl Decoder {
             .map(|stream| StreamDecoder::new(channels(stream)))
             .collect();
         Decoder {
-            // 10^(gain / (20 * 256))
-            gain: exp2(f32::from(head.gain) * (std::f32::consts::LOG2_10 / 5120.0)),
+            gain: factor(head.gain.into()),
             parts: vec![Vec::new(); streams.len()],
             streams,
             last: 960,
@@ -36,6 +41,12 @@ impl Decoder {
 
     pub fn head(&self) -> &Head {
         &self.head
+    }
+
+    /// Makes the sound louder or softer than the output gain of the header does, in
+    /// steps of 1/256 dB.
+    pub fn add_gain(&mut self, gain: i16) {
+        self.gain = factor(i32::from(self.head.gain) + i32::from(gain));
     }
 
     /// Whether the last packet had numbers that no encoder writes.
@@ -139,9 +150,9 @@ impl Decoder {
     }
 
     fn amplify(&self, samples: &mut [f32]) {
-        if self.head.gain != 0 {
+        if let Some(gain) = self.gain {
             for sample in samples {
-                *sample *= self.gain;
+                *sample *= gain;
             }
         }
     }
