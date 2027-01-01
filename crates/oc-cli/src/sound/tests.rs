@@ -200,7 +200,7 @@ fn samples_of_caf_files_in_the_order_of_wave_files() {
         let file = caf(
             b"lpcm",
             numbers,
-            &[layout.clone()],
+            std::slice::from_ref(&layout),
             &frame(little).repeat(9000),
         );
         let (played, written) = convert("lpcm", &file, false);

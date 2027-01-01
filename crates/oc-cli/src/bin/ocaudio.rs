@@ -94,6 +94,11 @@ fn convert(input: &str, output: &str, raw: bool) -> Result<Option<Played>, Strin
     let Some(mut track) = oc_cli::sound::open(Box::new(file))? else {
         return Ok(None);
     };
+    // The input is read while the output is written.
+    let same = fs::canonicalize(output).ok() == fs::canonicalize(input).ok();
+    if same {
+        return Err("the output would overwrite the input".into());
+    }
     let played = track.write(Path::new(output), raw)?;
     eprintln!(
         "{input}: {} in {}, {} Hz, {} channel(s), {} frames",
@@ -104,8 +109,10 @@ fn convert(input: &str, output: &str, raw: bool) -> Result<Option<Played>, Strin
         played.frames
     );
     if let Some(error) = &played.first_error {
-        let count = played.damaged;
-        eprintln!("{input}: {count} damaged packet(s) became silence, the first is {error}");
+        match played.damaged {
+            0 => eprintln!("{input}: decoding ended at {error}"),
+            n => eprintln!("{input}: {n} damaged packet(s) became silence, the first is {error}"),
+        }
     }
     if played.missing > 0 {
         let count = played.missing;

@@ -54,6 +54,7 @@ dependencies = [
  "oc-bitstream",
  "oc-caf",
  "oc-codecs",
+ "oc-fuzz",
  "oc-heif",
  "oc-hevc",
  "oc-media",

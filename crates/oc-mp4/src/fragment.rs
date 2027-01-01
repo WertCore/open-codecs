@@ -170,7 +170,7 @@ impl State {
             return;
         };
         self.time = time;
-        while track.stts.last().map_or(false, |run| run.0 == 0) {
+        while track.stts.last().is_some_and(|run| run.0 == 0) {
             track.stts.pop();
         }
         let Some(last) = track.stts.last_mut() else {

@@ -88,7 +88,7 @@ pub fn open(mut source: Box<dyn Source>) -> Result<Option<Track>, String> {
     // The packets of an MP4 file can be anywhere, so its table could name the
     // same ones over and over, and a small file hold endless audio.
     let size = track.as_ref().and_then(|track| track.packets.totals());
-    if size.map_or(false, |(_, bytes)| bytes > length) {
+    if size.is_some_and(|(_, bytes)| bytes > length) {
         return Err("the packets of the track are larger than the file".into());
     }
     Ok(track)

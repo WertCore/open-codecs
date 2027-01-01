@@ -129,8 +129,10 @@ impl Writer {
         let odd = !self.raw && self.written % 2 != 0;
         let result = self.file().and_then(|file| {
             file.write_all(&[0][..odd as usize])?;
-            file.seek(SeekFrom::Start(0))?;
-            file.write_all(&header)?;
+            if !header.is_empty() {
+                file.seek(SeekFrom::Start(0))?;
+                file.write_all(&header)?;
+            }
             file.flush()
         });
         match result {
