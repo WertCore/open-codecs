@@ -17,10 +17,24 @@ pub struct Format {
 /// What the header says of the length where it cannot be corrected at the end.
 const ENDLESS: u64 = 0xFFFF_0000;
 
+/// The name of the `number`th file of what does not fit into one: `a.part2.wav`.
+pub fn part_path(path: &Path, number: u32) -> PathBuf {
+    let mut name = path.file_stem().unwrap_or_default().to_os_string();
+    name.push(format!(".part{number}"));
+    if let Some(extension) = path.extension() {
+        name.push(".");
+        name.push(extension);
+    }
+    path.with_file_name(name)
+}
+
 /// Writes a file that is opened for the first samples, so that one which was there
 /// stays if there are none.
 pub struct Writer {
     path: PathBuf,
+    /// The file that is written now, from 1 on, and the path of the first.
+    part: u32,
+    first: PathBuf,
     format: Format,
     raw: bool,
     /// Bytes of samples so far.
@@ -36,6 +50,8 @@ impl Writer {
     pub fn new(path: &Path, format: Format, raw: bool) -> Writer {
         Writer {
             path: path.to_path_buf(),
+            part: 1,
+            first: path.to_path_buf(),
             format,
             raw,
             written: 0,
@@ -153,7 +169,26 @@ impl Writer {
 
     /// Whether there is a file, or a part of one.
     pub fn has_begun(&self) -> bool {
-        self.file.is_some()
+        self.part > 1 || self.file.is_some()
+    }
+
+    /// Goes on with samples of another format, which a WAVE file cannot have: in a
+    /// file of their own, if there were any before.
+    pub fn next_part(&mut self, format: Format) -> Result<(), String> {
+        if self.file.is_some() {
+            self.finish()?;
+            self.file = None;
+            self.written = 0;
+            self.part += 1;
+            self.path = part_path(&self.first, self.part);
+        }
+        self.format = format;
+        Ok(())
+    }
+
+    /// How many files there are.
+    pub fn parts(&self) -> u32 {
+        self.part
     }
 
     /// Corrects the header, and makes a file if there were no samples.
@@ -173,5 +208,37 @@ impl Writer {
             _ => Ok(()),
         });
         result.map_err(|error| self.failed(error))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn another_format_is_another_file() {
+        let name = format!("oc_parts_{}.a.wav", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        let format = |channels, bits| Format {
+            channels,
+            sample_rate: 8000,
+            bits: Some(bits),
+            mask: 0,
+        };
+        let mut writer = Writer::new(&path, format(1, 16), false);
+        // Nothing was written yet.
+        writer.next_part(format(2, 16)).unwrap();
+        writer.integers(&[1, 2, 3, 4]).unwrap();
+        writer.next_part(format(1, 24)).unwrap();
+        writer.integers(&[5]).unwrap();
+        writer.finish().unwrap();
+        assert_eq!(writer.parts(), 2);
+        let second = part_path(&path, 2);
+        assert!(second.to_string_lossy().ends_with(".a.part2.wav"));
+        for (path, channels, length) in [(path, 2, 8), (second, 1, 3)] {
+            let index = oc_wav::Index::open(&mut File::open(&path).unwrap()).unwrap();
+            assert_eq!((index.channels, index.data.1), (channels, length));
+            std::fs::remove_file(path).unwrap();
+        }
     }
 }
