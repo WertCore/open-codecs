@@ -372,6 +372,14 @@ it takes 57 to 76 % of the time of CoreAudio and 37 to 43 % of FFmpeg's
 (`docs/details.md`). Open: speed on a real x86_64 CPU, the player, and `ocaudio` reading MP3,
 Ogg, AVI and MPEG-TS packet by packet.
 
+**FLAC. Done.** `crates/oc-flac` decodes everything in RFC 9639, and what older files have
+besides, to exact integers, checks all three checksums, goes on after damage and seeks.
+`ocaudio` reads it from FLAC files, Ogg, MP4, Matroska, CAF, WAVE and AVI, and writes another
+file where a stream changes its format. All official test files of the IETF decode, with the
+right MD5 sums, also the ones that FFmpeg and CoreAudio refuse. `tests/flac.ps1` is the oracle
+test. On one thread of an M2 it takes @RATIO@ (`docs/details.md`). Open: the player,
+and the speed on a real x86_64 CPU.
+
 **AVI demuxing. Done.** `crates/oc-avi` is a dependency-free RIFF/AVI
 demuxer: `hdrl` (`avih`, `strl`/`strh`/`strf`, optional `strn`, OpenDML
 `dmlh`), `movi` chunks including `LIST 'rec '` groups and odd-byte padding,
