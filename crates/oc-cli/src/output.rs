@@ -84,15 +84,28 @@ impl Output {
     }
 
     pub fn write(&mut self, frame: &Frame) -> Result<(), String> {
+        if !self.full() {
+            self.first.get_or_insert(frame.info);
+        }
+        self.write_with(|samples| {
+            frame.write_planar(samples);
+            Ok(())
+        })
+    }
+
+    /// Writes what `fill` puts into the buffer as one frame. If it fails, the
+    /// file stays as it is.
+    pub fn write_with(&mut self, fill: impl FnOnce(&mut Vec<u8>) -> Result<(), String>) -> Result<(), String> {
         if self.full() {
             return Ok(());
         }
+        if self.path.is_some() {
+            self.samples.clear();
+            fill(&mut self.samples)?;
+        }
         self.frames += 1;
-        self.first.get_or_insert(frame.info);
         self.open()?;
         if let (Some(path), Some(file)) = (&self.path, &mut self.file) {
-            self.samples.clear();
-            frame.write_planar(&mut self.samples);
             self.bytes += self.samples.len() as u64;
             file.write_all(&self.samples)
                 .map_err(|error| format!("{path}: {error}"))?;
