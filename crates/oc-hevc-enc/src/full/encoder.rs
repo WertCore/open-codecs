@@ -1,9 +1,10 @@
 //! Takes pictures, decides in which order and with which references to code them,
 //! and puts the stream together.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
+use super::ahead::{pass_on, Look, Moves};
 use super::filter::Offsets;
 use super::headers::{level, SliceHeader, Stream, IDR};
 use super::motion::{Lists, Temporal, MAX_REFS};
@@ -39,6 +40,9 @@ pub enum RateControl {
     /// The same quantiser for all, from 0 (best) to 51, but for what the place of
     /// a picture between others suggests.
     Quantizer(i32),
+    /// About the same quality for all, on the scale of quantisers: parts that
+    /// others are predicted from get a better one, and busy parts a worse one.
+    Quality(f32),
 }
 
 #[derive(Clone, Debug)]
@@ -57,6 +61,16 @@ pub struct EncoderConfig {
     /// Pictures from one that only refers to earlier ones to the next: 1, 2, 4 or
     /// 8.
     pub group: usize,
+    /// Pictures to look at before the one that is coded is decided on.
+    pub lookahead: usize,
+    /// A keyframe where the scene changes.
+    pub scene_cuts: bool,
+    /// How much quantisers follow what others are predicted from, and how busy a
+    /// block is; 1 is usual. Not with [`RateControl::Quantizer`].
+    pub tree: f32,
+    pub adaptive: f32,
+    /// Explicit weights for references in fades.
+    pub weighted: bool,
     pub threads: usize,
     pub slices: usize,
     /// Without any loss.
@@ -81,6 +95,11 @@ impl Default for EncoderConfig {
             rate: RateControl::Quantizer(28),
             keyframe_interval: 250,
             group: 8,
+            lookahead: 24,
+            scene_cuts: true,
+            tree: 1.0,
+            adaptive: 1.0,
+            weighted: true,
             threads: 0,
             slices: 1,
             lossless: false,
@@ -131,9 +150,10 @@ impl Encoder {
         if !fits(config.width) || !fits(config.height) {
             return Err(Error::InvalidSize);
         }
-        let RateControl::Quantizer(qp) = config.rate;
-        if !(0..=51).contains(&qp) {
-            return Err(Error::InvalidQp);
+        match config.rate {
+            RateControl::Quantizer(qp) if (0..=51).contains(&qp) => {}
+            RateControl::Quality(qp) if (0.0..=51.0).contains(&qp) => {}
+            _ => return Err(Error::InvalidQp),
         }
         let samples = match config.bit_depth {
             8 => Samples::Eight(Inner::new(&config)),
@@ -147,8 +167,8 @@ impl Encoder {
         &self.config
     }
 
-    /// The VPS, SPS and PPS.
-    pub fn parameter_sets(&self) -> [Vec<u8>; 3] {
+    /// The VPS, SPS and all PPS.
+    pub fn parameter_sets(&self) -> Vec<Vec<u8>> {
         match &self.samples {
             Samples::Eight(inner) => inner.stream.parameter_sets(),
             Samples::Ten(inner) => inner.stream.parameter_sets(),
@@ -190,6 +210,17 @@ impl Encoder {
 struct Waiting<T> {
     index: usize,
     source: Arc<[Plane<T>; 3]>,
+    look: Arc<Look<T>>,
+    /// Whether the scene changes with it.
+    cut: bool,
+}
+
+/// A picture that others can refer to.
+struct Known<T> {
+    index: usize,
+    reference: Reference<T>,
+    source: Arc<[Plane<T>; 3]>,
+    look: Arc<Look<T>>,
 }
 
 /// What a picture is to be.
@@ -205,6 +236,11 @@ struct Plan<T> {
     lists: [Vec<i32>; 2],
     /// What to keep for this one and those that follow.
     keep: Vec<(i32, bool)>,
+    /// What was found in those references before.
+    moves: [Vec<Option<Arc<Moves>>>; 2],
+    /// The quantiser of the slice, and of blocks of 16x16 if they have their own.
+    qp: i32,
+    qps: Vec<i8>,
 }
 
 struct Inner<T> {
@@ -218,7 +254,12 @@ struct Inner<T> {
     /// only refers to earlier ones.
     key: usize,
     last: i32,
-    known: Vec<Arc<Reference<T>>>,
+    known: Vec<Arc<Known<T>>>,
+    /// By the indices of two pictures: where the blocks of the first are from in
+    /// the second.
+    moves: HashMap<(usize, usize), Arc<Moves>>,
+    /// Of all pictures that may still be needed, by their indices.
+    looks: HashMap<usize, Arc<Look<T>>>,
 }
 
 fn tools(preset: Preset) -> Tools {
@@ -293,7 +334,11 @@ impl<T: Pixel> Inner<T> {
         let fps = config.fps.0.max(1) as f64 / config.fps.1.max(1) as f64;
         let pictures = 6.min(refs + [1, 2, 3, 5][group.trailing_zeros() as usize]);
         let (level, high_tier) = level(coded, fps, 0, 0, pictures);
-        let RateControl::Quantizer(qp) = config.rate;
+        let own_qps = matches!(config.rate, RateControl::Quality(_)) && !config.lossless;
+        let qp = match config.rate {
+            RateControl::Quantizer(qp) => qp,
+            RateControl::Quality(qp) => qp.round() as i32,
+        };
         let stream = Stream {
             shown: (config.width, config.height),
             coded,
@@ -301,11 +346,14 @@ impl<T: Pixel> Inner<T> {
             depth: config.bit_depth,
             strong: stress.map_or(true, |_| flag(18)),
             temporal: stress.map_or(true, |_| flag(19)),
-            weighted: stress.map_or(!config.lossless, |_| flag(20)),
+            weighted: stress.map_or(config.weighted && !config.lossless, |_| flag(20)),
             sao: stress.map_or(!config.lossless, |_| flag(21)),
             parallel: if stress.is_some() { (2 + pick(22, 8)).min(ctb as u32) } else { 2 },
             qp,
-            qp_block: stress.and_then(|_| flag(17).then(|| ctb - pick(5, 4).min((ctb - min_cb) as u32) as u8)),
+            qp_block: match stress {
+                Some(_) => flag(17).then(|| ctb - pick(5, 4).min((ctb - min_cb) as u32) as u8),
+                None => own_qps.then_some(4),
+            },
             chroma_offsets: if stress.is_some() && flag(16) { [pick(3, 8) as i32 - 5, 4 - pick(8, 8) as i32] } else { [0; 2] },
             deblock: match stress {
                 Some(_) if flag(10) && flag(4) => None,
@@ -334,7 +382,7 @@ impl<T: Pixel> Inner<T> {
             init_type: 0,
         };
         let config = EncoderConfig { group, ..config.clone() };
-        Inner { config, tools, stream, process, waiting: VecDeque::new(), taken: 0, key: 0, last: 0, known: Vec::new() }
+        Inner { config, tools, stream, process, waiting: VecDeque::new(), taken: 0, key: 0, last: 0, known: Vec::new(), moves: HashMap::new(), looks: HashMap::new() }
     }
 
     fn push(&mut self, yuv: &[T]) -> Vec<Packet> {
@@ -358,8 +406,15 @@ impl<T: Pixel> Inner<T> {
             load(cb, w / 2, h / 2, cw / 2, ch / 2),
             load(cr, w / 2, h / 2, cw / 2, ch / 2),
         ];
-        self.waiting.push_back(Waiting { index: self.taken, source: Arc::new(source) });
+        let look = Arc::new(Look::new(&source, self.stream.depth));
+        let index = self.taken;
         self.taken += 1;
+        self.looks.insert(index, look.clone());
+        self.waiting.push_back(Waiting { index, source: Arc::new(source), look, cut: false });
+        if index > 0 && self.config.stress.is_none() {
+            let cut = self.is_cut(index);
+            self.waiting.back_mut().expect("it was just put there").cut = cut && self.config.scene_cuts;
+        }
         self.go_on(false)
     }
 
@@ -370,30 +425,77 @@ impl<T: Pixel> Inner<T> {
     /// Codes as many groups as can be decided on.
     fn go_on(&mut self, all: bool) -> Vec<Packet> {
         let mut out = Vec::new();
-        while let Some(first) = self.waiting.front() {
-            let interval = self.config.keyframe_interval.max(1);
-            let index = first.index;
-            if index == 0 || index - self.key >= interval {
-                let picture = self.waiting.pop_front().expect("there is a first one");
-                self.key = index;
+        let ahead = if self.config.stress.is_some() { 0 } else { self.config.lookahead };
+        while !self.waiting.is_empty() && (all || self.waiting.len() >= self.config.group + ahead) {
+            let size = self.next_size(0, self.key);
+            let (group, key) = match size {
+                None => (1, true),
+                Some(size) => (size, false),
+            };
+            let group: Vec<_> = self.waiting.drain(..group).collect();
+            let mut layers = if key {
+                let picture = group.into_iter().next().expect("there is a first one");
+                self.key = picture.index;
                 self.last = 0;
-                let plan = Plan { picture, poc: 0, layer: 0, key: true, referred: true, lists: Default::default(), keep: Vec::new() };
-                out.extend(self.code(vec![vec![plan]]));
-                continue;
-            }
-            // Up to the next keyframe.
-            let left = self.key + interval - index;
-            if self.waiting.len() < self.config.group.min(left) && !all {
-                break;
-            }
-            let size = self.config.group.min(left).min(self.waiting.len());
-            // The largest power of two; what is left makes smaller groups.
-            let size = if size.is_power_of_two() { size } else { size.next_power_of_two() / 2 };
-            let group: Vec<_> = self.waiting.drain(..size).collect();
-            let plans = self.plan(group);
-            out.extend(self.code(plans));
+                vec![vec![Plan { picture, poc: 0, layer: 0, key: true, referred: true, lists: Default::default(), keep: Vec::new(), moves: Default::default(), qp: 0, qps: Vec::new() }]]
+            } else {
+                self.plan(group)
+            };
+            self.quantisers(&mut layers);
+            out.extend(self.code(layers));
+            let oldest = self.known.iter().map(|k| k.index).min().unwrap_or(0);
+            self.moves.retain(|(from, to), _| *from >= oldest && *to >= oldest);
+            self.looks.retain(|index, _| *index >= oldest);
         }
         out
+    }
+
+    /// How many pictures the next group has, from place `at` of those that wait
+    /// on, or none if a keyframe is next.
+    fn next_size(&self, at: usize, key: usize) -> Option<usize> {
+        let interval = self.config.keyframe_interval.max(1);
+        let is_key = |w: &Waiting<T>| w.index == 0 || w.index - key >= interval || (w.cut && w.index > key);
+        if is_key(&self.waiting[at]) {
+            return None;
+        }
+        // Up to the next keyframe.
+        let most = self.config.group.min(self.waiting.len() - at);
+        let size = (1..most).find(|&i| is_key(&self.waiting[at + i])).unwrap_or(most);
+        // A power of two; what is left makes smaller groups.
+        Some(if size.is_power_of_two() { size } else { size.next_power_of_two() / 2 })
+    }
+
+    /// Whether the last picture that waits has little to do with the one before.
+    fn is_cut(&mut self, index: usize) -> bool {
+        if self.waiting.len() < 2 {
+            return false;
+        }
+        let moves = self.moves(index, index - 1);
+        let here = &self.waiting[self.waiting.len() - 1].look;
+        let before = &self.waiting[self.waiting.len() - 2].look;
+        let intra: u64 = here.intra.iter().map(|&c| c as u64).sum();
+        if moves.total() * 10 < intra * 7 {
+            return false;
+        }
+        // A fade is none.
+        let weight = (here.spread[0] / before.spread[0].max(0.25)).clamp(0.0, 4.0);
+        let offset = here.mean[0] - weight * before.mean[0];
+        here.weighted(before, &moves, weight, offset, self.stream.depth) * 10 >= intra * 7
+    }
+
+    /// Where the blocks of a picture that waits are from in another one.
+    fn moves(&mut self, index: usize, other: usize) -> Arc<Moves> {
+        if let Some(moves) = self.moves.get(&(index, other)) {
+            return moves.clone();
+        }
+        let (a, b) = (&self.looks[&index], &self.looks[&other]);
+        // From a neighbour, going on in the same way.
+        let near = if other < index { index - 1 } else { index + 1 };
+        let start = self.moves.get(&(index, near)).cloned();
+        let times = index.abs_diff(other) as f32;
+        let moves = Arc::new(a.moves(b, start.as_ref().map(|m| (&**m, times))));
+        self.moves.insert((index, other), moves.clone());
+        moves
     }
 
     /// Orders a group: the last one first, then those in the middle of others.
@@ -403,7 +505,7 @@ impl<T: Pixel> Inner<T> {
         let base = self.last;
         let refs = self.tools.refs;
         // Order counts of earlier pictures that are still known, the last first.
-        let mut past: Vec<i32> = self.known.iter().map(|r| r.poc).collect();
+        let mut past: Vec<i32> = self.known.iter().map(|k| k.reference.poc).collect();
         past.sort_unstable_by(|a, b| b.cmp(a));
         let mut layers: Vec<Vec<Plan<T>>> = Vec::new();
         let mut group: Vec<Option<Waiting<T>>> = group.into_iter().map(Some).collect();
@@ -425,7 +527,18 @@ impl<T: Pixel> Inner<T> {
                 let take = |a: &[i32], b: &[i32]| a.iter().chain(b).copied().take(most).collect::<Vec<_>>();
                 let lists = if layer == 0 { [take(&before, &[]), Vec::new()] } else { [take(&before, &after), take(&after, &before)] };
                 let picture = group[*at as usize - 1].take().expect("each has one place");
-                pictures.push(Plan { picture, poc, layer, key: false, referred: step > 1 || layer == 0, lists, keep: Vec::new() });
+                pictures.push(Plan {
+                    picture,
+                    poc,
+                    layer,
+                    key: false,
+                    referred: step > 1 || layer == 0,
+                    lists,
+                    keep: Vec::new(),
+                    moves: Default::default(),
+                    qp: 0,
+                    qps: Vec::new(),
+                });
             }
             known.extend(here.iter().map(|at| base + at));
             layers.push(pictures);
@@ -433,6 +546,12 @@ impl<T: Pixel> Inner<T> {
             layer += 1;
         }
         self.last = base + n;
+        if self.config.stress.is_none() {
+            let key = self.key as i32;
+            for plan in layers.iter_mut().flatten() {
+                plan.moves = [0, 1].map(|l| plan.lists[l].iter().map(|&poc| Some(self.moves(plan.picture.index, (key + poc) as usize))).collect());
+            }
+        }
         // What is needed from each picture on, and the last ones for later groups.
         let room = self.stream.pictures - 1;
         let mut all: Vec<&mut Plan<T>> = layers.iter_mut().flatten().collect();
@@ -481,9 +600,10 @@ impl<T: Pixel> Inner<T> {
             for (plan, result) in layer.into_iter().zip(results) {
                 let (done, header) = result.into_inner().unwrap().expect("all are coded");
                 out.push(self.packet(&plan, &done, &header));
-                self.known.retain(|r| plan.keep.iter().any(|k| k.0 == r.poc));
+                self.known.retain(|r| plan.keep.iter().any(|k| k.0 == r.reference.poc));
                 if plan.referred {
-                    self.known.push(Arc::new(done.reference));
+                    let Waiting { index, source, look, .. } = plan.picture;
+                    self.known.push(Arc::new(Known { index, reference: done.reference, source, look }));
                 }
             }
         }
@@ -524,8 +644,8 @@ impl<T: Pixel> Inner<T> {
     fn one(&self, plan: &Plan<T>, threads: usize) -> (Done<T>, SliceHeader) {
         let stream = &self.stream;
         let config = &self.config;
-        let find = |poc: i32| -> &Reference<T> {
-            self.known.iter().find(|r| r.poc == poc).expect("references are kept")
+        let find = |poc: i32| -> &Known<T> {
+            self.known.iter().find(|k| k.reference.poc == poc).expect("references are kept")
         };
         let b_slice = !plan.lists[1].is_empty();
         let mut lists = Lists { b_slice, current: plan.poc, ..Lists::default() };
@@ -533,15 +653,14 @@ impl<T: Pixel> Inner<T> {
             lists.count[l] = plan.lists[l].len();
             lists.poc[l][..plan.lists[l].len()].copy_from_slice(&plan.lists[l]);
         }
-        let references = [0, 1].map(|l| plan.lists[l].iter().map(|&poc| find(poc)).collect::<Vec<_>>());
-        let searched = [0, 1].map(|l| references[l].iter().map(|r| &r.planes[0]).collect::<Vec<_>>());
-        let RateControl::Quantizer(base) = config.rate;
-        let mut qp = (base + if plan.key { 0 } else { [1, 2, 3, 4][plan.layer] }).clamp(0, 51);
+        let known = [0, 1].map(|l| plan.lists[l].iter().map(|&poc| find(poc)).collect::<Vec<_>>());
+        let references = [0, 1].map(|l| known[l].iter().map(|k| &k.reference).collect::<Vec<_>>());
+        let mut qp = plan.qp;
         let (w16, h16) = (stream.coded.0.div_ceil(16), stream.coded.1.div_ceil(16));
-        let mut qps = Vec::new();
+        let mut qps = plan.qps.clone();
         let mut from_l0 = true;
         let mut init_flag = false;
-        let mut weights = None;
+        let mut weights = if stream.weighted && config.stress.is_none() { self.weights(plan, &known) } else { None };
         let mut temporal = stream.temporal && !plan.key;
         let seed = config.stress.map_or(0, |s| s.wrapping_mul(2_654_435_761) ^ plan.picture.index as u32);
         let mut collocated = 0;
@@ -579,6 +698,24 @@ impl<T: Pixel> Inner<T> {
         // B slices start from the other kind of models with the flag.
         let init_type = if plan.key { 0 } else if b_slice != init_flag { 2 } else { 1 };
         let worth = worths(stream.depth, stream.chroma_offsets, [0.6, 0.6, 0.65, 0.7, 0.8][if plan.key { 0 } else { plan.layer + 1 }]);
+        // Luma with its weight, to look for blocks in.
+        let changed: [Vec<Option<Plane<T>>>; 2] = [0, 1].map(|l| {
+            let one = |(i, r): (usize, &&Reference<T>)| {
+                let table = weights.as_ref()?;
+                let (weight, offset) = table.of(l, i, 0);
+                let denominator = table.denominator[0];
+                ((weight, offset) != Weights::NEUTRAL(denominator)).then(|| weigh(&r.planes[0], weight, denominator, offset, stream.depth))
+            };
+            references[l].iter().enumerate().map(one).collect()
+        });
+        let searched = [0, 1].map(|l| {
+            let planes = references[l].iter().zip(&changed[l]);
+            planes.map(|(r, changed)| changed.as_ref().unwrap_or(&r.planes[0])).collect::<Vec<_>>()
+        });
+        let moves = [0, 1].map(|l| {
+            let all = plan.moves[l].iter().map(|m| m.as_deref());
+            all.chain(std::iter::repeat(None)).take(references[l].len()).collect::<Vec<_>>()
+        });
         let source_list = references[!from_l0 as usize].get(collocated).copied();
         let frame = Frame {
             rules,
@@ -601,6 +738,7 @@ impl<T: Pixel> Inner<T> {
             collocated: source_list.filter(|_| temporal),
             references,
             searched,
+            moves,
             weights,
             qp,
             qps: &qps,
@@ -627,4 +765,168 @@ impl<T: Pixel> Inner<T> {
         };
         (done, header)
     }
+
+    /// Finds weights for the references of a picture whose brightness is another
+    /// one, as in a fade: those that make mean and spread the same.
+    fn weights(&self, plan: &Plan<T>, known: &[Vec<&Known<T>>; 2]) -> Option<Weights> {
+        let depth = self.stream.depth;
+        let scale = (1 << (depth - 8)) as f64;
+        let here = &plan.picture.look;
+        // Exact weights by list, picture and component.
+        let mut exact: [Vec<[Option<f64>; 3]>; 2] = Default::default();
+        for l in 0..2 {
+            for (i, other) in known[l].iter().enumerate() {
+                let mut found = [None; 3];
+                for c in 0..3 {
+                    let there = &other.look;
+                    let weight = if there.spread[c] < 0.5 * scale { 1.0 } else { (here.spread[c] / there.spread[c]).clamp(0.02, 8.0) };
+                    let offset = here.mean[c] - weight * there.mean[c];
+                    if (weight - 1.0).abs() < 0.01 && offset.abs() < 0.5 * scale {
+                        continue;
+                    }
+                    let better = if c == 0 {
+                        let Some(moves) = plan.moves[l].get(i).and_then(|m| m.as_ref()) else { continue };
+                        let (before, after) = (moves.total(), here.weighted(there, moves, weight, offset, depth));
+                        after * 100 < before * 95
+                    } else {
+                        let (before, after) = compare(&plan.picture.source[c], &other.source[c], weight, offset);
+                        after * 100 < before * 90
+                    };
+                    found[c] = better.then_some(weight);
+                }
+                exact[l].push(found);
+            }
+        }
+        let all = || exact.iter().flatten();
+        if all().flatten().all(Option::is_none) {
+            return None;
+        }
+        // The finest denominators for which the largest weight can be told.
+        let denominator = [0..1, 1..3].map(|of| {
+            let largest = all().flat_map(|w| &w[of.clone()]).flatten().fold(0.0, |m: f64, &w| m.max(w));
+            (0..=6).rev().find(|&d| largest * (1 << d) as f64 <= ((1 << d) + 127) as f64).unwrap_or(0)
+        });
+        let mut weights = Weights { denominator, ..Weights::default() };
+        for l in 0..2 {
+            for i in 0..MAX_REFS {
+                for c in 0..3 {
+                    let one = 1 << denominator[(c > 0) as usize];
+                    let value = &mut weights.values[l][i][c];
+                    *value = (one, 0);
+                    let Some(weight) = exact[l].get(i).and_then(|w| w[c]) else { continue };
+                    let weight = (weight * one as f64).round() as i32;
+                    let there = known[l][i].look.mean[c];
+                    let offset = (here.mean[c] - weight as f64 / one as f64 * there) / scale;
+                    let offset = offset.round().clamp(-128.0, 127.0) as i32;
+                    // 7.4.7.3 tells offsets of chroma relative to the weight.
+                    if c == 0 || (-512..512).contains(&(offset - 128 + 128 * weight / one)) {
+                        *value = (weight, offset * scale as i32);
+                    }
+                }
+            }
+        }
+        Some(weights)
+    }
+
+    /// Decides on the quantisers of a group.
+    fn quantisers(&mut self, layers: &mut [Vec<Plan<T>>]) {
+        let base = match self.config.rate {
+            RateControl::Quantizer(base) => {
+                for plan in layers.iter_mut().flatten() {
+                    plan.qp = (base + if plan.key { 0 } else { plan.layer as i32 + 1 }).clamp(0, 51);
+                }
+                return;
+            }
+            RateControl::Quality(base) => base,
+        };
+        let e = |n: &str, d: f32| std::env::var(n).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+        let (tree, adaptive) = (self.config.tree * e("TREE", 1.5), self.config.adaptive * e("AQ", 0.3));
+        let used = if tree > 0.0 { self.used(layers) } else { HashMap::new() };
+        for plan in layers.iter_mut().flatten() {
+            let look = &plan.picture.look;
+            let mean = look.energy.iter().sum::<f32>() / look.energy.len() as f32;
+            let nothing = Vec::new();
+            let used = used.get(&plan.picture.index).unwrap_or(&nothing);
+            let layer = if plan.key { e("L0", 0.0) } else { [e("L1", 2.0), e("L2", 2.0), e("L3", 3.0), e("L4", 3.0)][plan.layer] };
+            let offsets = look.energy.iter().zip(&look.intra).enumerate().map(|(i, (energy, &intra))| {
+                let used = used.get(i).copied().unwrap_or(0.0);
+                let intra = intra as f32;
+                adaptive * (energy - mean) - tree * ((intra + used) / intra).log2()
+            });
+            plan.qps = offsets.map(|offset| (base + layer + offset).round().clamp(0.0, 51.0) as i8).collect();
+            let sum: i32 = plan.qps.iter().map(|&q| q as i32).sum();
+            plan.qp = (sum as f32 / plan.qps.len() as f32).round() as i32;
+        }
+    }
+
+    /// How much the blocks of the pictures of a group are used by those that
+    /// follow, as far as they are known.
+    fn used(&mut self, layers: &[Vec<Plan<T>>]) -> HashMap<usize, Vec<f32>> {
+        let key = self.key;
+        // In the order of coding: the pictures, and which they are predicted from.
+        let mut order: Vec<(usize, Vec<usize>)> = Vec::new();
+        for plan in layers.iter().flatten() {
+            let mut from: Vec<usize> = plan.lists.iter().filter_map(|l| l.first()).map(|&poc| (key as i32 + poc) as usize).collect();
+            from.dedup();
+            order.push((plan.picture.index, from));
+        }
+        let (mut at, mut key) = (0, key);
+        let mut last = (key as i32 + self.last) as usize;
+        while at < self.waiting.len() {
+            let Some(n) = self.next_size(at, key) else {
+                key = self.waiting[at].index;
+                last = key;
+                order.push((key, Vec::new()));
+                at += 1;
+                continue;
+            };
+            order.push((last + n, vec![last]));
+            let mut step = n / 2;
+            while step > 0 {
+                order.extend((step..n).step_by(2 * step).map(|i| (last + i, vec![last + i - step, last + i + step])));
+                step /= 2;
+            }
+            last += n;
+            at += n;
+        }
+        let mut used: HashMap<usize, Vec<f32>> = HashMap::new();
+        for (index, from) in order.iter().rev() {
+            if from.is_empty() {
+                continue;
+            }
+            let moves: Vec<Arc<Moves>> = from.iter().map(|&other| self.moves(*index, other)).collect();
+            let look = &self.looks[index];
+            let blocks = look.intra.len();
+            let own = used.get(index).cloned().unwrap_or_else(|| vec![0.0; blocks]);
+            let mut out: Vec<Vec<f32>> = from.iter().map(|other| used.remove(other).unwrap_or_else(|| vec![0.0; blocks])).collect();
+            let moves: Vec<&Moves> = moves.iter().map(|m| &**m).collect();
+            pass_on((look.across, look.down), &look.intra, &own, &moves, &mut out);
+            used.extend(from.iter().copied().zip(out));
+        }
+        used
+    }
+}
+
+/// A plane with an explicit weight, as prediction makes it from whole samples.
+fn weigh<T: Pixel>(plane: &Plane<T>, weight: i32, denominator: u32, offset: i32, depth: u32) -> Plane<T> {
+    let most = (1i32 << depth) - 1;
+    let round = 1 << denominator >> 1;
+    let table: Vec<T> = (0..=most).map(|v| T::narrow((((v * weight + round) >> denominator) + offset).clamp(0, most) as u16)).collect();
+    let data = plane.data.iter().map(|v| table[v.wide() as usize & (table.len() - 1)]).collect();
+    Plane { data, ..*plane }
+}
+
+/// The difference of two planes without motion, as they are and with a weight, for
+/// some of their samples.
+fn compare<T: Pixel>(a: &Plane<T>, b: &Plane<T>, weight: f64, offset: f64) -> (u64, u64) {
+    let (mut before, mut after) = (0.0, 0.0);
+    for y in (0..a.height).step_by(4) {
+        let row = |p: &Plane<T>| p.at(0, y as isize)..p.at(p.width as isize, y as isize);
+        for (a, b) in a.data[row(a)].iter().zip(&b.data[row(b)]).step_by(3) {
+            let (a, b) = (a.wide() as f64, b.wide() as f64);
+            before += (a - b).abs();
+            after += (a - (b * weight + offset)).abs();
+        }
+    }
+    (before as u64, after as u64)
 }

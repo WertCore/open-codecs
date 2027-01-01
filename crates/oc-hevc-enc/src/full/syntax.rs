@@ -251,6 +251,17 @@ pub struct Rules {
 /// Writes a coding block. `qp_delta` is there when the next block with
 /// coefficients has to say it, and taken by it.
 pub fn write_cu<C: Coder>(c: &mut C, rules: &Rules, cu: &Cu, tu: &[u16], levels: [&[i16]; 3], qp_delta: &mut Option<i32>) {
+    let cells = 1usize << (2 * (cu.log2 - 2));
+    let coded = cu.intra || (!cu.skip && has_any(&tu[..cells], TU_CODED[0] | TU_CODED[1] | TU_CODED[2]));
+    write_block(c, rules, cu, coded);
+    if coded {
+        let mut tree = Tree { c, rules, cu, tu, levels, qp_delta };
+        tree.node(0, cu.log2, 0, [true; 2], 0);
+    }
+}
+
+/// All of a coding block before its transform tree, which it has if it is `coded`.
+pub fn write_block<C: Coder>(c: &mut C, rules: &Rules, cu: &Cu, coded: bool) {
     if rules.bypass {
         c.bin(TRANSQUANT, cu.bypass);
     }
@@ -267,7 +278,6 @@ pub fn write_cu<C: Coder>(c: &mut C, rules: &Rules, cu: &Cu, tu: &[u16], levels:
     if !cu.intra || cu.log2 == rules.min_cb {
         part_mode(c, rules, cu);
     }
-    let cells = 1usize << (2 * (cu.log2 - 2));
     if cu.intra {
         let count = if cu.part == Part::Quarters { 4 } else { 1 };
         let places: [Option<usize>; 4] = std::array::from_fn(|i| cu.likely[i].iter().position(|&m| m == cu.modes[i]));
@@ -295,16 +305,10 @@ pub fn write_cu<C: Coder>(c: &mut C, rules: &Rules, cu: &Cu, tu: &[u16], levels:
         for (pu, &(_, _, w, h)) in cu.pu.iter().zip(&blocks[..count]) {
             prediction_unit(c, rules, cu, pu, w + h);
         }
-        let coded = has_any(&tu[..cells], TU_CODED[0] | TU_CODED[1] | TU_CODED[2]);
         if !(cu.part == Part::Whole && cu.pu[0].merge.is_some()) {
             c.bin(RQT_ROOT_CBF, coded);
         }
-        if !coded {
-            return;
-        }
     }
-    let mut tree = Tree { c, rules, cu, tu, levels, qp_delta };
-    tree.node(0, cu.log2, 0, [true; 2], 0);
 }
 
 /// Whether a transform block in these cells has one of the bits.

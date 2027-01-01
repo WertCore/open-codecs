@@ -217,10 +217,11 @@ impl Stream {
         w.flag(false); // bitstream_restriction_flag
     }
 
-    fn pps(&self) -> Vec<u8> {
+    /// The second one is for pictures with explicit weights.
+    fn pps(&self, weighted: bool) -> Vec<u8> {
         let rules = &self.rules;
         let mut w = BitWriter::new();
-        w.ue(0); // pps_pic_parameter_set_id
+        w.ue(weighted as u32); // pps_pic_parameter_set_id
         w.ue(0); // pps_seq_parameter_set_id
         w.flag(false); // dependent_slice_segments_enabled_flag
         w.flag(false); // output_flag_present_flag
@@ -239,8 +240,8 @@ impl Stream {
         w.se(self.chroma_offsets[0]); // pps_cb_qp_offset
         w.se(self.chroma_offsets[1]); // pps_cr_qp_offset
         w.flag(false); // pps_slice_chroma_qp_offsets_present_flag
-        w.flag(self.weighted); // weighted_pred_flag
-        w.flag(self.weighted); // weighted_bipred_flag
+        w.flag(weighted); // weighted_pred_flag
+        w.flag(weighted); // weighted_bipred_flag
         w.flag(rules.bypass); // transquant_bypass_enabled_flag
         w.flag(false); // tiles_enabled_flag
         w.flag(self.wavefront); // entropy_coding_sync_enabled_flag
@@ -264,9 +265,13 @@ impl Stream {
         nal(34, w)
     }
 
-    /// The VPS, SPS and PPS.
-    pub fn parameter_sets(&self) -> [Vec<u8>; 3] {
-        [self.vps(), self.sps(), self.pps()]
+    /// The VPS, SPS and every PPS.
+    pub fn parameter_sets(&self) -> Vec<Vec<u8>> {
+        let mut sets = vec![self.vps(), self.sps(), self.pps(false)];
+        if self.weighted {
+            sets.push(self.pps(true));
+        }
+        sets
     }
 
     /// The bits per second and buffer size that the parameter sets have room to
@@ -284,7 +289,7 @@ impl Stream {
         if (16..=23).contains(&s.kind) {
             w.flag(false); // no_output_of_prior_pics_flag
         }
-        w.ue(0); // slice_pic_parameter_set_id
+        w.ue(s.weights.is_some() as u32); // slice_pic_parameter_set_id
         if row > 0 {
             let ctb = 1usize << self.rules.ctb;
             let (across, down) = (self.coded.0.div_ceil(ctb), self.coded.1.div_ceil(ctb));
@@ -342,8 +347,8 @@ impl Stream {
                     w.ue(s.collocated as u32); // collocated_ref_idx
                 }
             }
-            if self.weighted {
-                weight_table(&mut w, s.weights.as_ref(), &s.lists, self.depth);
+            if let Some(weights) = &s.weights {
+                weight_table(&mut w, weights, &s.lists, self.depth);
             }
             w.ue(5 - self.rules.max_merge as u32); // five_minus_max_num_merge_cand
         }
@@ -415,9 +420,7 @@ pub struct SliceHeader {
 }
 
 /// 7.3.6.3
-fn weight_table(w: &mut BitWriter, weights: Option<&Weights>, lists: &Lists, depth: u32) {
-    let neutral = Weights::default();
-    let weights = weights.unwrap_or(&neutral);
+fn weight_table(w: &mut BitWriter, weights: &Weights, lists: &Lists, depth: u32) {
     let [luma, chroma] = weights.denominator;
     w.ue(luma); // luma_log2_weight_denom
     w.se(chroma as i32 - luma as i32); // delta_chroma_log2_weight_denom

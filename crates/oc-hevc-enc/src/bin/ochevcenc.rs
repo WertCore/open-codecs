@@ -15,6 +15,12 @@ const USAGE: &str = "usage: ochevcenc <input.y4m|input.yuv> <output.265|output.m
   --frames N          stop after this many
   --preset NAME       fastest, faster, fast, medium, slow or slowest
   --qp N              the same quantiser for all, 0 to 51
+  --crf N             about the same quality for all, on the scale of --qp
+  --tree X            how much quantisers follow what is predicted from a part (1)
+  --aq X              how much quantisers follow how busy a part is (1)
+  --no-weighted       no explicit weights in fades
+  --no-scenecut       no keyframes where the scene changes
+  --lookahead N       pictures to look at before deciding on one
   --keyint N          the most pictures between keyframes (250)
   --group N           pictures between those that only refer back: 1, 2, 4, 8
   --threads N         0 for one per core
@@ -63,6 +69,12 @@ fn parse() -> Result<Options, String> {
                 config.preset = Preset::ALL.into_iter().find(|p| p.name() == text).ok_or(format!("no preset {text:?}"))?;
             }
             "--qp" => config.rate = RateControl::Quantizer(number(&arg, value()?)?),
+            "--crf" => config.rate = RateControl::Quality(number(&arg, value()?)?),
+            "--tree" => config.tree = number(&arg, value()?)?,
+            "--aq" => config.adaptive = number(&arg, value()?)?,
+            "--no-weighted" => config.weighted = false,
+            "--no-scenecut" => config.scene_cuts = false,
+            "--lookahead" => config.lookahead = number(&arg, value()?)?,
             "--keyint" => config.keyframe_interval = number(&arg, value()?)?,
             "--group" => config.group = number(&arg, value()?)?,
             "--threads" => config.threads = number(&arg, value()?)?,

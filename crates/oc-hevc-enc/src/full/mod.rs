@@ -3,6 +3,7 @@
 //! control of the rate. It looks for the best way to code each block by what its
 //! bits and its errors count; [`crate::VideoEncoder`] is for speed above all.
 
+mod ahead;
 mod block;
 mod encoder;
 mod filter;
@@ -18,6 +19,7 @@ mod tests;
 
 pub use encoder::{Encoder, EncoderConfig, Packet, Preset, RateControl};
 
+use ahead::Moves;
 use block::Worth;
 use motion::{Lists, Mv, Stored, Temporal, MAX_REFS};
 use syntax::Rules;
@@ -114,6 +116,8 @@ pub struct Frame<'a, T> {
     /// Luma of the same with its weight, to look for blocks in.
     searched: [Vec<&'a Plane<T>>; 2],
     collocated: Option<&'a Reference<T>>,
+    /// Vectors that the look ahead found, for blocks of 16x16.
+    moves: [Vec<Option<&'a Moves>>; 2],
     weights: Option<Weights>,
     /// Of the slice, and for blocks of 16x16.
     qp: i32,
@@ -156,8 +160,8 @@ impl<'a, T: Pixel> Frame<'a, T> {
     }
 
     /// A vector that was found before for the samples around a place.
-    fn hint(&self, _list: usize, _index: usize, _x: usize, _y: usize) -> Mv {
-        [0; 2]
+    fn hint(&self, list: usize, index: usize, x: usize, y: usize) -> Mv {
+        self.moves[list][index].map_or([0; 2], |moves| moves.mv[y / 16 * self.width.div_ceil(16) + x / 16])
     }
 }
 

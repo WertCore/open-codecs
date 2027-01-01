@@ -10,7 +10,7 @@ use crate::EncoderConfig;
 /// `order` tells which place each has on the screen, and `keys` which are
 /// keyframes.
 pub fn mp4(
-    config: &EncoderConfig, parameter_sets: &[Vec<u8>; 3], samples: &[Vec<u8>], order: &[usize], keys: &[bool],
+    config: &EncoderConfig, parameter_sets: &[Vec<u8>], samples: &[Vec<u8>], order: &[usize], keys: &[bool],
 ) -> Result<Vec<u8>, String> {
     let sps = Sps::parse_nal(&parameter_sets[1]).map_err(|e| e.to_string())?;
     let ptl = &sps.profile_tier_level;
@@ -33,7 +33,9 @@ pub fn mp4(
         num_temporal_layers: 1,
         temporal_id_nested: 1,
         length_size_minus_one: 3,
-        arrays: (32..).zip(parameter_sets).map(|(kind, set)| (kind, true, vec![set.clone()])).collect(),
+        arrays: (32..=34)
+            .map(|kind| (kind, true, parameter_sets.iter().filter(|set| set[0] >> 1 == kind).cloned().collect()))
+            .collect(),
     };
     // One second has so many units that a picture has a whole number of them.
     let (rate, per) = (config.fps.0.max(1), config.fps.1.max(1));

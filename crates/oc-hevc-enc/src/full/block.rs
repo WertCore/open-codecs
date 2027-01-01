@@ -148,6 +148,9 @@ pub struct Trial<T> {
     /// The samples it gives, [`ROW`] apart.
     pub made: [Vec<T>; 3],
     pub cost: u64,
+    /// Whether `made` is the prediction only, and `levels` are still to be added,
+    /// and `models` are those before the block.
+    later: bool,
     /// The models after it.
     pub models: Models,
 }
@@ -162,8 +165,34 @@ impl<T: Pixel> Trial<T> {
             levels: [vec![0; n], vec![0; n / 4], vec![0; n / 4]],
             made: [rows(1 << log2), rows(1 << log2 >> 1), rows(1 << log2 >> 1)],
             cost: u64::MAX,
+            later: false,
             models: [0; NUM_CONTEXTS],
         }
+    }
+
+    /// Adds the levels to the prediction, and goes on with the models.
+    fn complete(&mut self, f: &Frame<T>, b: &mut Buffers<T>, worth: &Worth) {
+        let size = 1usize << self.cu.log2;
+        for by in (0..size).step_by(4) {
+            for bx in (0..size).step_by(4) {
+                let at = z(bx, by);
+                let word = self.tu[at];
+                for c in 0..3 {
+                    if word & TU_CODED[c] == 0 {
+                        continue;
+                    }
+                    let sub = (c > 0) as usize;
+                    let n = (1usize << (word & TU_LOG2) >> sub).max(4);
+                    let levels = &self.levels[c][at * (16 >> (2 * sub))..][..n * n];
+                    let to = &mut self.made[c][(by >> sub) * ROW + (bx >> sub)..];
+                    quant::restore(levels, n, worth.scaled[c], f.depth, word & TU_SKIP[c] != 0, Kind::Dct, &mut b.scaled, to, ROW);
+                }
+            }
+        }
+        let mut counter = Counter::new(self.models);
+        write_cu(&mut counter, &f.rules, &self.cu, &self.tu, self.levels(), &mut None);
+        self.models = counter.models;
+        self.later = false;
     }
 
     fn levels(&self) -> [&[i16]; 3] {
@@ -176,7 +205,7 @@ pub struct Buffers<T> {
     pub residual: [i16; 1024],
     coefficients: [i16; 1024],
     scaled: [i16; 1024],
-    levels: [[i16; 1024]; 2],
+    other: [i16; 1024],
     pub block: [T; 1024],
 }
 
@@ -260,7 +289,7 @@ impl<'a, T: Pixel> Worker<'a, T> {
                 residual: [0; 1024],
                 coefficients: [0; 1024],
                 scaled: [0; 1024],
-                levels: [[0; 1024]; 2],
+                other: [0; 1024],
                 block: [T::default(); 1024],
             },
             hints: [[[0; 2]; MAX_REFS]; 2],
@@ -334,9 +363,12 @@ impl<'a, T: Pixel> Worker<'a, T> {
     /// Makes the best way for a block the one that is used.
     fn commit(&mut self, f: &Frame<'a, T>, x: usize, y: usize, log2: u8) {
         let size = 1usize << log2;
-        let best = self.trials[log2 as usize - 3][0].as_ref().expect("there is one for the size");
+        let best = self.trials[log2 as usize - 3][0].as_mut().expect("there is one for the size");
         let at = z(x, y);
         let cells = 1usize << (2 * (log2 - 2));
+        if best.later {
+            best.complete(f, &mut self.buffers, &self.worth);
+        }
         self.cus[at / 4] = best.cu;
         self.tu[at..at + cells].copy_from_slice(&best.tu[..cells]);
         for c in 0..3 {
@@ -400,47 +432,45 @@ impl<'a, T: Pixel> Worker<'a, T> {
         }
         let merged = cu.part == Part::Whole && cu.pu[0].merge.is_some();
         let keep = self.worth;
-        let mut error = 0;
+        let later = !f.stress && !cu.bypass;
         let mut any = false;
-        if nothing > 0 || f.stress {
-            self.inter_tree(f, &mut trial, x, y, (0, 0), log2, 0);
-            any = has_any(&trial.tu[..cells], TU_CODED[0] | TU_CODED[1] | TU_CODED[2]);
-            if any {
-                for c in 0..3 {
-                    let sub = (c > 0) as usize;
-                    let n = size >> sub;
-                    let (source, stride) = f.source_at(c, px >> sub, py >> sub);
-                    error += sse(source, stride, &trial.made[c], ROW, n, n) * keep.weight[c];
-                }
-            }
-        }
         let mut cost = u64::MAX;
         let mut models = self.models;
-        if any {
-            let mut counter = Counter::new(self.models);
-            write_cu(&mut counter, &f.rules, &trial.cu, &trial.tu, trial.levels(), &mut None);
-            cost = error + keep.of(counter.bits);
-            models = counter.models;
+        if nothing > 0 || f.stress {
+            let blocks = self.inter_tree(f, &mut trial, x, y, (0, 0), log2, 0);
+            any = has_any(&trial.tu[..cells], TU_CODED[0] | TU_CODED[1] | TU_CODED[2]);
+            if any {
+                // All but the transform tree, whose cost is known already.
+                let mut counter = Counter::new(self.models);
+                write_block(&mut counter, &f.rules, &trial.cu, true);
+                cost = blocks + keep.of(counter.bits);
+            }
         }
         if !any || (!f.stress && nothing < cost) {
             let mut empty = trial.cu;
             empty.skip = merged;
             empty.bypass = false;
-            let tu = [(log2.min(f.rules.max_tb)) as u16; 256];
             let mut counter = Counter::new(self.models);
-            write_cu(&mut counter, &f.rules, &empty, &tu, [&[], &[], &[]], &mut None);
+            write_block(&mut counter, &f.rules, &empty, false);
             let other = nothing + keep.of(counter.bits);
             if other < cost {
+                any = false;
                 cost = other;
                 models = counter.models;
                 trial.cu = empty;
-                trial.tu = tu;
+                trial.tu[..cells].fill(log2.min(f.rules.max_tb) as u16);
                 for c in 0..3 {
                     let n = size >> (c > 0) as usize;
                     copy(&self.prediction[c], ROW, &mut trial.made[c], ROW, n, n);
                 }
             }
         }
+        if any && !later {
+            let mut counter = Counter::new(self.models);
+            write_cu(&mut counter, &f.rules, &trial.cu, &trial.tu, trial.levels(), &mut None);
+            models = counter.models;
+        }
+        trial.later = any && later;
         trial.cost = cost;
         trial.models = models;
         self.keep_better(d, trial);
@@ -564,7 +594,8 @@ impl<'a, T: Pixel> Worker<'a, T> {
         let to = &mut trial.made[c][at..];
         copy(&self.prediction[c][at..], ROW, to, ROW, n, n);
         let levels = &mut trial.levels[c][z(bx, by) * (16 >> (2 * sub))..][..n * n];
-        let how = How { c, n, intra: None, bypass: trial.cu.bypass, cbf: cbf_ctx(c, depth) };
+        let later = !f.stress && !trial.cu.bypass;
+        let how = How { c, n, intra: None, bypass: trial.cu.bypass, cbf: cbf_ctx(c, depth), later };
         code_block(f, &mut self.buffers, &self.models, &self.worth, &mut self.random, how, source, (to, ROW), levels)
     }
 
@@ -757,6 +788,7 @@ impl<'a, T: Pixel> Worker<'a, T> {
         let mut counter = Counter::new(self.models);
         write_cu(&mut counter, &f.rules, &trial.cu, &trial.tu, trial.levels(), &mut None);
         trial.cost = error + self.worth.of(counter.bits);
+        trial.later = false;
         trial.models = counter.models;
         self.keep_better(d, trial);
     }
@@ -848,7 +880,7 @@ impl<'a, T: Pixel> Worker<'a, T> {
         copy(&self.buffers.block, n, to, AROUND, n, n);
         let source = f.source_at(c, (self.near.x + x + bx) >> sub, (self.near.y + y + by) >> sub);
         let levels = &mut trial.levels[c][z(bx, by) * (16 >> (2 * sub))..][..n * n];
-        let how = How { c, n, intra: Some(mode), bypass: trial.cu.bypass, cbf: cbf_ctx(c, depth) };
+        let how = How { c, n, intra: Some(mode), bypass: trial.cu.bypass, cbf: cbf_ctx(c, depth), later: false };
         code_block(f, &mut self.buffers, &self.models, &self.worth, &mut self.random, how, source, (to, AROUND), levels)
     }
 
@@ -1061,19 +1093,22 @@ struct How {
     bypass: bool,
     /// The context of the flag for coefficients.
     cbf: usize,
+    /// Only the levels are wanted for now.
+    later: bool,
 }
 
 /// Codes the difference between `source` and the prediction in `to`, which then
-/// has what a decoder makes of it.
+/// has what a decoder makes of it. Costs are estimates from the coefficients.
 #[allow(clippy::too_many_arguments)]
 fn code_block<T: Pixel>(
     f: &Frame<T>, b: &mut Buffers<T>, models: &Models, worth: &Worth, random: &mut Random, how: How,
     (source, source_stride): (&[T], usize), (to, stride): (&mut [T], usize), levels: &mut [i16],
 ) -> Coded {
-    let How { c, n, intra, bypass, cbf } = how;
+    let How { c, n, intra, bypass, cbf, later } = how;
     let log2 = n.trailing_zeros();
     let nothing = subtract(source, source_stride, to, stride, n, &mut b.residual) * worth.weight[c];
-    let empty = Coded { any: false, skip: false, cost: nothing + worth.of(cost_of(models, cbf, false)) };
+    let flags = [cost_of(models, cbf, false), cost_of(models, cbf, true)];
+    let empty = Coded { any: false, skip: false, cost: nothing + worth.of(flags[0]) };
     if nothing == 0 {
         return empty;
     }
@@ -1081,13 +1116,14 @@ fn code_block<T: Pixel>(
     let bits = |levels: &[i16], skip: Option<bool>, hide: bool| {
         let mut counter = Counter::new(*models);
         residual(&mut counter, levels, log2, c, scan, skip, hide);
-        counter.bits + cost_of(models, cbf, true)
+        counter.bits + flags[1]
     };
     if bypass {
         levels.copy_from_slice(&b.residual[..n * n]);
         copy(source, source_stride, to, stride, n, n);
         return Coded { any: true, skip: false, cost: worth.of(bits(levels, None, false)) };
     }
+    let weight = worth.weight[c] as f32;
     let block = Block {
         log2,
         component: c,
@@ -1095,11 +1131,10 @@ fn code_block<T: Pixel>(
         qp: worth.scaled[c],
         depth: f.depth,
         intra: intra.is_some(),
-        lambda: worth.bit * 256.0 / worth.weight[c] as f32,
+        lambda: worth.bit * 256.0 / weight,
         hide: f.rules.hide_signs,
     };
     let sine = c == 0 && n == 4 && intra.is_some();
-    let kind = if sine { Kind::Dst } else { Kind::Dct };
     let may_skip = f.rules.transform_skip && n == 4;
     let mut best = empty;
     let chance = f.stress.then(|| random.below(4));
@@ -1124,39 +1159,25 @@ fn code_block<T: Pixel>(
                 *v = if random.below(n * n) < many { (random.below(size) as i32 - size as i32 / 2) as i16 } else { 0 };
             }
         }
-        let out = &mut b.levels[1][..n * n];
-        let any = if f.tools.optimise && !f.stress {
-            let flags = [cost_of(models, cbf, false), cost_of(models, cbf, true)];
-            quant::optimise(&block, &b.coefficients, models, flags, out)
+        let out = &mut b.other[..n * n];
+        // For the flag, about.
+        let flag = if may_skip { worth.of(cost_of(models, TRANSFORM_SKIP + (c > 0) as usize, skip)) as i64 } else { 0 };
+        let cost = if f.tools.optimise && !f.stress {
+            let Some(change) = quant::optimise(&block, &b.coefficients, models, flags, out) else { continue };
+            nothing as i64 + (change * weight) as i64 + flag
         } else {
-            quant::round(&block, &b.coefficients, out)
+            let Some(change) = quant::round(&block, &b.coefficients, out) else { continue };
+            nothing as i64 + (change * weight) as i64 + worth.of(bits(out, may_skip.then_some(skip), block.hide)) as i64
         };
-        if !any {
-            continue;
-        }
-        copy(to, stride, &mut b.block, n, n, n);
-        quant::restore(out, n, block.qp, f.depth, skip, kind, &mut b.scaled, &mut b.block, n);
-        let error = sse(source, source_stride, &b.block, n, n, n) * worth.weight[c];
-        let cost = error + worth.of(bits(out, may_skip.then_some(skip), block.hide));
+        let cost = cost.max(0) as u64;
         if cost < best.cost || f.stress {
             best = Coded { any: true, skip, cost };
-            b.levels.swap(0, 1);
-            if may_skip {
-                // `b.block` is needed once more for the other way.
-                b.scaled[1000..1016].iter_mut().zip(&b.block[..16]).for_each(|(to, v)| *to = v.wide() as i16);
-            }
+            levels.copy_from_slice(out);
         }
     }
-    if best.any {
-        levels.copy_from_slice(&b.levels[0][..n * n]);
-        if may_skip {
-            for (i, v) in b.scaled[1000..1016].iter_mut().enumerate() {
-                to[i / 4 * stride + i % 4] = T::narrow(*v as u16);
-                *v = 0;
-            }
-        } else {
-            copy(&b.block, n, to, stride, n, n);
-        }
+    if best.any && !later {
+        let kind = if sine { Kind::Dst } else { Kind::Dct };
+        quant::restore(levels, n, block.qp, f.depth, best.skip, kind, &mut b.scaled, to, stride);
     }
     best
 }
