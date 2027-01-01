@@ -489,21 +489,22 @@ fn probe(path: &str, scan_limit: usize) -> std::io::Result<()> {
         }
     }
     {
+        let mut head = [0u8; 8];
+        let read = File::open(path).and_then(|mut file| file.read_exact(&mut head));
+        // FLAC frames in an MP4 file are not for this. What could be MPEG-TS has to
+        // wait, as a few sync bytes can be there by chance.
+        let mp4 = matches!(&head[4..], b"ftyp" | b"moov" | b"mdat" | b"wide" | b"free" | b"skip");
+        if read.is_ok() && !mp4 && probe_flac(path)? {
+            return Ok(());
+        }
+    }
+    {
         let mut head = [0u8; 8192];
         if let Ok(mut f) = File::open(path) {
             let n = f.read(&mut head).unwrap_or(0);
             if oc_ts::is_ts(&head[..n]) {
                 return probe_ts(path);
             }
-        }
-    }
-    {
-        let mut head = [0u8; 8];
-        let read = File::open(path).and_then(|mut file| file.read_exact(&mut head));
-        // FLAC frames in an MP4 file are not for this.
-        let mp4 = matches!(&head[4..], b"ftyp" | b"moov" | b"mdat" | b"wide" | b"free" | b"skip");
-        if read.is_ok() && !mp4 && probe_flac(path)? {
-            return Ok(());
         }
     }
     // A raw MPEG audio stream (Layer I, II or III) has no container: look

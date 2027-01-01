@@ -99,10 +99,13 @@ pub fn open(mut source: Box<dyn Source>) -> Result<Option<Track>, String> {
         flac::ogg(source)?
     } else if oc_avi::is_avi(&head) {
         flac::avi(source)?
-    } else if head.starts_with(b"RIFF") || oc_ts::is_ts(&head) {
+    } else if head.starts_with(b"RIFF") {
         None
     } else if flac::is_flac(&mut source)? {
+        // Before the others, as it has checksums and they can be there by chance.
         Some(flac::file(source)?)
+    } else if oc_ts::is_ts(&head) {
+        None
     } else {
         adts(source, &head, length)?
     };

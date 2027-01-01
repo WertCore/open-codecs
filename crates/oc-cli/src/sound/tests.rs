@@ -613,6 +613,15 @@ fn flac_files_are_checked_against_their_sum() {
     assert_eq!(samples(&written.unwrap()), all);
 }
 
+/// Sync bytes of MPEG-TS can be in any file by chance, or in a picture.
+#[test]
+fn a_flac_file_with_sync_bytes_is_no_transport_stream() {
+    let blocks = [&FLAC[..42], &[6, 0, 0x20, 0], &[0x47; 0x2000], &FLAC[42..]].concat();
+    assert!(oc_ts::is_ts(&blocks[..8192]));
+    let (played, _) = convert("flac_sync", &blocks, false);
+    assert_eq!(played.unwrap().checksum, Some(true));
+}
+
 #[test]
 fn flac_frames_that_are_missing() {
     let all = flac_samples("flac_want1");
