@@ -76,6 +76,8 @@ $pilHelper = Join-Path $root 'tests\mjpeg_pil.py'
 # `$file` sample by sample, and passes when no sample differs by more than
 # one. Our output stays in `$work\$name.oc.yuv` for the byte comparisons.
 function Compare-Case($name, $file, $pixfmt, $w, $h, $frames, $chroma, $source = $file) {
+    # What ocyuvdiff calls greyscale.
+    if ($chroma -eq 'gray') { $chroma = 400 }
     $ref = Join-Path $work ($name + '.ref.yuv')
     $oc = Join-Path $work ($name + '.oc.yuv')
     Remove-Item $ref, $oc -ErrorAction SilentlyContinue
@@ -87,7 +89,7 @@ function Compare-Case($name, $file, $pixfmt, $w, $h, $frames, $chroma, $source =
     $oclen = (Get-Item $oc).Length
     if ($oclen -ne $reflen) { $script:fail++; Write-Output ('FAIL {0} :: size oc={1} ref={2}' -f $name, $oclen, $reflen); return }
     $line = First (& $diff $ref $oc 8 $w $h $frames $chroma 2>&1 | Out-String)
-    if ($line -match 'differing (\d+)\s+max (\d+)') {
+    if ($line -match 'samples [1-9]\d*\s+differing (\d+)\s+max (\d+)') {
         if ([int]$Matches[2] -le 1) {
             $script:pass++
             Write-Output ('PASS {0} ({1} frames, differing {2}, max {3})' -f $name, $frames, $Matches[1], $Matches[2])
