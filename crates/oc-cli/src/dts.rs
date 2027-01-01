@@ -215,7 +215,9 @@ pub fn asset_name(asset: Option<&Asset>) -> String {
     let kind = details.kind.and_then(|kind| KINDS.get(kind as usize));
     let mut parts: Vec<String> = kind.map(|kind| kind.to_string()).into_iter().collect();
     // Three letters, or anything in a damaged file.
-    let language = details.language.filter(|l| l.iter().all(u8::is_ascii_alphabetic));
+    let language = details
+        .language
+        .filter(|l| l.iter().all(u8::is_ascii_alphabetic));
     parts.extend(language.map(|l| l.iter().map(|&b| char::from(b)).collect()));
     parts.push(format!("{} ch", details.channels));
     parts.push(format!("{} Hz", details.sample_rate));

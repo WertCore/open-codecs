@@ -7,11 +7,13 @@ mod writer;
 
 use std::path::PathBuf;
 
-use oc_cli::dts::{describe, Info};
+use oc_cli::dts::{asset_name, describe, Info};
 use oc_cli::sound::{self, Codec, Played, Track};
 use oc_dts::{Options, Profile};
 use oc_mkv::mux::{mux, MuxSample, MuxTrack};
-use writer::{core_frame, lossless_substream, xll_frame, CoreChannel, Random, Start};
+use writer::{
+    core_frame, lossless_substream, substream, xll_frame, AssetSpec, CoreChannel, Random, Start,
+};
 
 const FRAMES: usize = 5;
 
@@ -191,6 +193,56 @@ fn two_bands_make_a_192_khz_file() {
     let wave = oc_wav::Wav::parse(&out).unwrap();
     assert_eq!((wave.channels, wave.sample_rate), (3, 192_000));
     assert_eq!(samples(&out).len(), FRAMES * 2048 * 3 * 3);
+}
+
+#[test]
+fn one_asset_of_several_or_a_mix_of_them() {
+    let film = AssetSpec::new(xll_frame(&source(0), 0x3f, 24, 12), 6, 24);
+    let mut comment = AssetSpec::new(xll_frame(&source(1)[..1], 0x01, 24, 12), 1, 24);
+    comment.index = 1;
+    comment.kind = Some((3, *b"eng"));
+    // The film as it is, and the comment 6 dB lower in C.
+    let gains = [
+        (0, 1),
+        (30, 6),
+        (2, 2),
+        (7, 3),
+        (0, 1),
+        (61, 6),
+        (1, 6),
+        (49, 6),
+    ];
+    comment.mix = Some(gains.to_vec());
+    let unit = substream(0, &[film, comment], &[&[0b01], &[0b11]], &[0x0f]);
+    let file = [&unit[..]; 3].concat();
+    let found = sound::probe_dts(Box::new(std::io::Cursor::new(file.clone()))).unwrap();
+    let contents = found.unwrap().info.unwrap().contents;
+    assert_eq!(contents.presentations, [vec![0], vec![0, 1]]);
+    let name = asset_name(contents.assets[1].as_ref());
+    assert_eq!(name, "comments, eng, 1 ch, 48000 Hz, 24 bit");
+
+    for (asset, presentation, channels) in [(0, None, 6), (1, None, 1), (0, Some(1), 6)] {
+        let options = Options {
+            asset,
+            presentation,
+            ..Options::default()
+        };
+        let options = sound::Options {
+            dts: options,
+            ..sound::Options::default()
+        };
+        let file = Box::new(std::io::Cursor::new(file.clone()));
+        let mut track = sound::open_with(file, options).unwrap().unwrap();
+        assert_eq!(track.channels, channels);
+        let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("assets");
+        let played = track.write(&path, false).unwrap();
+        assert_eq!((played.frames, played.is_whole()), (3072, true));
+        std::fs::remove_file(&path).unwrap();
+        let Codec::Dts(dts) = &track.codec else {
+            panic!("another codec");
+        };
+        assert_eq!(dts.notes().len(), presentation.is_none() as usize);
+    }
 }
 
 #[test]
