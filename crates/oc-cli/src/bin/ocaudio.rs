@@ -1,9 +1,9 @@
 //! ocaudio: decode an AAC (ADTS, MP4, Matroska, AVI or MPEG-TS), MP3 (raw, MP4,
 //! Matroska, AVI or MPEG-TS), Vorbis (Ogg or Matroska), Apple Lossless (MP4,
-//! QuickTime, Matroska or CAF), PCM AVI or CAF, or WAVE file to WAVE or float PCM.
+//! QuickTime, Matroska or CAF), FLAC (raw, Ogg, MP4, Matroska or CAF), PCM AVI or CAF, or WAVE file to WAVE or float PCM.
 //!
 //! The output is a canonical 16-bit PCM RIFF/WAVE file by default, except that
-//! Apple Lossless and integers in CAF files keep their bit depth and every sample
+//! FLAC, Apple Lossless and integers in CAF files keep their bit depth and every sample
 //! its exact value.  With `--raw` the interleaved `f32` samples are written
 //! little-endian instead, which is what the regression suite compares against
 //! FFmpeg.
@@ -23,7 +23,7 @@ use oc_cli::sound::Played;
 use oc_wav::{Format, Wav};
 
 fn usage() -> ExitCode {
-    eprintln!("usage: ocaudio <input.aac|input.mp4|input.m4a|input.caf|input.mkv|input.avi|input.ts|input.ogg|input.wav> <output.wav|output.f32> [--raw]");
+    eprintln!("usage: ocaudio <input.aac|input.flac|input.mp4|input.m4a|input.caf|input.mkv|input.avi|input.ts|input.ogg|input.wav> <output.wav|output.f32> [--raw]");
     ExitCode::from(2)
 }
 
@@ -129,7 +129,7 @@ fn convert(input: &str, output: &str, raw: bool) -> Result<Option<Played>, Strin
     );
     if let Some(error) = &played.first_error {
         match played.damaged {
-            0 => eprintln!("{input}: decoding ended at {error}"),
+            0 => eprintln!("{input}: what could not be decoded is {error}"),
             n => eprintln!("{input}: {n} damaged packet(s) became silence, the first is {error}"),
         }
     }
@@ -139,6 +139,11 @@ fn convert(input: &str, output: &str, raw: bool) -> Result<Option<Played>, Strin
     }
     if played.left_out {
         eprintln!("{input}: {LEFT_OUT}");
+    }
+    match played.checksum {
+        Some(true) => eprintln!("{input}: the samples have the MD5 sum that the file says"),
+        Some(false) => eprintln!("{input}: the samples do not have the MD5 sum that the file says"),
+        None => {}
     }
     Ok(Some(played))
 }

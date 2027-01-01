@@ -357,9 +357,14 @@ pub struct Config {
 }
 
 impl Config {
-    /// Parses metadata blocks, with the signature `fLaC` of a file (Matroska, CAF)
-    /// or without (the `dfLa` box of MP4, behind its version and flags).
+    /// Parses metadata blocks, with the signature `fLaC` of a file (Matroska, Ogg)
+    /// or without, or in a whole `dfLa` box (CAF). That of an MP4 file is without its
+    /// header: its contents start with the four bytes of version and flags.
     pub fn parse(private: &[u8]) -> Result<Config> {
+        let private = match private.get(4..8) {
+            Some(b"dfLa") => private.get(12..).unwrap_or_default(),
+            _ => private,
+        };
         let mut info = None;
         let mut channel_mask = None;
         for (header, block) in blocks(private.strip_prefix(b"fLaC").unwrap_or(private)) {

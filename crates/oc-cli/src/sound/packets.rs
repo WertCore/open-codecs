@@ -48,6 +48,18 @@ enum Kind {
         end: u64,
         size: u64,
     },
+    /// Those of a logical stream of an Ogg file.
+    Ogg(Box<Ogg>),
+}
+
+struct Ogg {
+    reader: oc_ogg::Reader<Box<dyn Source>>,
+    serial: u32,
+    /// Whether a packet has sound, and is not a header.
+    is_sound: fn(&[u8]) -> bool,
+    /// Whether the first packet of a stream says that it goes on with this one.
+    goes_on: fn(&[u8]) -> bool,
+    ended: bool,
 }
 
 /// The largest ALAC packet: eight channels of 4096 samples as they are, and the
@@ -102,6 +114,24 @@ impl Packets {
         );
         packets.go_to(start)?;
         Ok(packets)
+    }
+
+    /// The packets of stream `serial` that are sound, and after its end those of the
+    /// next stream that goes on with it.
+    pub fn of_ogg(
+        source: Box<dyn Source>,
+        serial: u32,
+        is_sound: fn(&[u8]) -> bool,
+        goes_on: fn(&[u8]) -> bool,
+    ) -> Packets {
+        let ogg = Ogg {
+            reader: oc_ogg::Reader::new(source),
+            serial,
+            is_sound,
+            goes_on,
+            ended: false,
+        };
+        Packets::new(Box::new(io::empty()), Kind::Ogg(Box::new(ogg)))
     }
 
     /// Lets the codec say how long packets are.
@@ -183,6 +213,11 @@ impl Packets {
             Kind::Adts { end } => {
                 let end = *end;
                 return self.next_adts(end, packet);
+            }
+            Kind::Ogg(ogg) => {
+                let found = ogg.next(packet)?;
+                self.left_out |= ogg.reader.is_damaged() || !found && !ogg.ended;
+                return Ok(found.then_some(None));
             }
         };
         self.go_to(offset)?;
@@ -270,5 +305,23 @@ impl Packets {
         self.missing += u64::from(cut);
         self.left_out |= skipped && !cut;
         Ok(None)
+    }
+}
+
+impl Ogg {
+    fn next(&mut self, packet: &mut Vec<u8>) -> io::Result<bool> {
+        while let Some(found) = self.reader.next_packet(packet)? {
+            if found.first && self.ended && (self.goes_on)(packet) {
+                self.serial = found.serial;
+                self.ended = false;
+            }
+            if found.serial == self.serial && !self.ended {
+                self.ended = found.last;
+                if (self.is_sound)(packet) {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
     }
 }

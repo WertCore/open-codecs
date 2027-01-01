@@ -986,6 +986,7 @@ fn audio_tag_name(tag: u16) -> String {
         0x00FF => "AAC".to_string(),
         0x2000 => "AC3".to_string(),
         0x2001 => "DTS".to_string(),
+        0xF1AC => "FLAC".to_string(),
         other => format!("0x{other:04X}"),
     }
 }

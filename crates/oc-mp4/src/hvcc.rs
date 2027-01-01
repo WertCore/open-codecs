@@ -185,6 +185,9 @@ pub struct SampleEntry {
     pub av1_c: Option<Vec<u8>>,
     /// The magic cookie of an `alac` entry, without the version of its box.
     pub alac_cookie: Option<Vec<u8>>,
+    /// The metadata blocks in the `dfLa` box of a `fLaC` entry, without the version
+    /// of the box.
+    pub flac_blocks: Option<Vec<u8>>,
     /// Raw `vpcC` configuration record payload of a `vp09` entry.
     pub vp9_c: Option<Vec<u8>>,
     pub colr: Option<Colr>,
@@ -373,6 +376,7 @@ impl SampleEntry {
                     // AudioSpecificConfig can walk it themselves.
                     entry.esds = Some(payload.to_vec());
                 }
+                b"dfLa" => entry.flac_blocks = payload.get(4..).map(<[u8]>::to_vec),
                 b"btrt" => {
                     if payload.len() >= 12 {
                         let mut pb = Buf::new(payload);

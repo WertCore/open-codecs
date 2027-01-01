@@ -1,6 +1,7 @@
 //! What `ocaudio` does with sound: finds the track of a file, decodes it packet
 //! by packet and writes a WAVE file, all without having either in memory.
 
+mod flac;
 mod output;
 mod packets;
 mod track;
@@ -26,12 +27,17 @@ pub struct Played {
     pub missing: u64,
     /// Parts of the file could not be read, so nobody knows what was there.
     pub left_out: bool,
+    /// Whether the samples have the checksum that the file says, if it does.
+    pub checksum: Option<bool>,
 }
 
 impl Played {
     /// Whether all of the file was there and played.
     pub fn is_whole(&self) -> bool {
-        self.damaged == 0 && self.missing == 0 && !self.left_out
+        self.damaged == 0
+            && self.missing == 0
+            && !self.left_out
+            && self.checksum != Some(false)
     }
 }
 

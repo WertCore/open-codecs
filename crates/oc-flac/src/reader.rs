@@ -249,9 +249,20 @@ impl<R: Read + Seek> Reader<R> {
         &self.blocks
     }
 
+    /// Where the reader is: at the next frame, or behind the last.
+    pub fn offset(&self) -> u64 {
+        self.at
+    }
+
     /// Where the first frame is.
     pub fn sound_offset(&self) -> u64 {
         self.start
+    }
+
+    /// The header of the first frame that can be decoded, wherever the reader is.
+    pub fn first_header(&mut self) -> io::Result<Option<FrameHeader>> {
+        let found = self.find(self.start, self.length)?;
+        Ok(found.map(|(_, header)| header))
     }
 
     /// The contents of a metadata block, shorter if the file is.

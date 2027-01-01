@@ -1,4 +1,4 @@
-//! ocprobe: dissects MP4, Matroska, AVI, HEIF, MPEG-TS and CAF files, including
+//! ocprobe: dissects MP4, Matroska, AVI, HEIF, MPEG-TS, CAF and FLAC files, including
 //! HEVC parameter sets and the NAL stream.
 
 use std::collections::BTreeMap;
@@ -242,6 +242,28 @@ fn alac_fields(cookie: &[u8]) {
     }
 }
 
+fn print_fields(fields: oc_cli::flac_fields::Fields) {
+    for (label, value) in fields {
+        field(label, &value);
+    }
+}
+
+/// A FLAC file, or nothing if it is none.
+fn probe_flac(path: &str) -> std::io::Result<bool> {
+    let source = File::open(path)?;
+    let size = source.metadata()?.len();
+    let Some(fields) = oc_cli::flac_fields::of_file(source)? else {
+        return Ok(false);
+    };
+    println!("=== FILE ===");
+    field("path", path);
+    field("size", &format!("{} ({} bytes)", human(size), size));
+    println!();
+    println!("=== FLAC ===");
+    print_fields(fields);
+    Ok(true)
+}
+
 fn probe_caf(path: &str) -> std::io::Result<()> {
     let mut source = File::open(path)?;
     let size = source.metadata()?.len();
@@ -256,6 +278,8 @@ fn probe_caf(path: &str) -> std::io::Result<()> {
     field("codec", &fourcc(&description.format));
     if &description.format == b"alac" {
         alac_fields(&file.cookie);
+    } else if &description.format == b"flac" && !file.cookie.is_empty() {
+        print_fields(oc_cli::flac_fields::of_container(&file.cookie));
     } else {
         field(
             "audio",
@@ -331,6 +355,18 @@ fn probe_ogg(path: &str) -> std::io::Result<()> {
             return Ok(());
         }
     };
+    let mut is_flac = false;
+    for stream in &logical {
+        let Some(first) = stream.packets.first() else { continue };
+        if first.starts_with(b"\x7fFLAC") {
+            is_flac = true;
+            println!("=== FLAC STREAM ===");
+            field("logical stream serial", &format!("{:#010x}", stream.serial));
+            print_fields(oc_cli::flac_fields::of_container(first.get(9..).unwrap_or_default()));
+            field("packets", &stream.packets.len().to_string());
+            println!();
+        }
+    }
     // A new identification packet starts a new logical stream (a chained
     // file concatenates whole Vorbis streams).  Keep each logical stream's
     // serial so the granule position is looked up in the right page series.
@@ -344,6 +380,9 @@ fn probe_ogg(path: &str) -> std::io::Result<()> {
                 packets.push(packet);
             }
         }
+    }
+    if streams.is_empty() && is_flac {
+        return Ok(());
     }
     if streams.is_empty() {
         println!("=== VORBIS STREAM ===");
@@ -459,6 +498,15 @@ fn probe(path: &str, scan_limit: usize) -> std::io::Result<()> {
             }
         }
     }
+    {
+        let mut head = [0u8; 8];
+        let read = File::open(path).and_then(|mut file| file.read_exact(&mut head));
+        // FLAC frames in an MP4 file are not for this.
+        let mp4 = matches!(&head[4..], b"ftyp" | b"moov" | b"mdat" | b"wide" | b"free" | b"skip");
+        if read.is_ok() && !mp4 && probe_flac(path)? {
+            return Ok(());
+        }
+    }
     // A raw MPEG audio stream (Layer I, II or III) has no container: look
     // for a frame header before giving up on the MP4 reader.
     {
@@ -520,6 +568,8 @@ fn probe(path: &str, scan_limit: usize) -> std::io::Result<()> {
             field("sample entry", &entry.codec_name());
             if let Some(cookie) = &entry.alac_cookie {
                 alac_fields(cookie);
+            } else if let Some(blocks) = &entry.flac_blocks {
+                print_fields(oc_cli::flac_fields::of_container(blocks));
             } else {
                 field("resolution", &format!("{}x{}", track.width, track.height));
             }
@@ -1184,6 +1234,9 @@ fn probe_mkv(path: &str) -> std::io::Result<()> {
             );
             if track.codec_id == "A_ALAC" {
                 alac_fields(&track.codec_private);
+            }
+            if track.codec_id == "A_FLAC" {
+                print_fields(oc_cli::flac_fields::of_container(&track.codec_private));
             }
         }
         let samples: Vec<&oc_mkv::Sample<'_>> = movie
