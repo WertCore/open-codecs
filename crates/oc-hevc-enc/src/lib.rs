@@ -17,10 +17,15 @@
 //! decoder all accept the stream and agree on it sample for sample.
 
 mod cabac;
+mod full;
 mod kernels;
+mod mp4;
+mod progress;
 mod splice;
 mod video;
 
+pub use full::{Encoder, EncoderConfig, Packet, Preset, RateControl};
+pub use mp4::mp4;
 pub use splice::{Place, Samples, SpliceEncoder};
 pub use video::{EncodedFrame, VideoConfig, VideoEncoder};
 

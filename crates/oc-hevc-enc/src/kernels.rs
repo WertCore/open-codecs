@@ -178,17 +178,37 @@ fn code_block(
     residual: &[i16; 1024], n: usize, depth: u32, sum: u32, by: Quantizer, out: &mut [i16; 1024],
 ) -> bool {
     match n {
-        4 => code::<4>(residual, depth, sum, by, out),
-        8 => code::<8>(residual, depth, sum, by, out),
-        16 => code::<16>(residual, depth, sum, by, out),
-        _ => code::<32>(residual, depth, sum, by, out),
+        4 => code::<4, true>(residual, depth, sum, by, out),
+        8 => code::<8, true>(residual, depth, sum, by, out),
+        16 => code::<16, true>(residual, depth, sum, by, out),
+        _ => code::<32, true>(residual, depth, sum, by, out),
     }
+}
+
+with_avx2! {
+    /// The coefficients of `n` by `n` residual samples of `depth` bits.
+    pub fn transform / transform_body / transform_avx2 (
+        residual: &[i16; 1024], n: usize, depth: u32, out: &mut [i16; 1024],
+    )
+}
+
+#[inline(always)]
+fn transform_body(residual: &[i16; 1024], n: usize, depth: u32, out: &mut [i16; 1024]) {
+    let by = Quantizer { scale: 0, rounding: 0, shift: 0 };
+    match n {
+        4 => code::<4, false>(residual, depth, 0, by, out),
+        8 => code::<8, false>(residual, depth, 0, by, out),
+        16 => code::<16, false>(residual, depth, 0, by, out),
+        _ => code::<32, false>(residual, depth, 0, by, out),
+    };
 }
 
 /// The forward DCT, scaled as the inverse one expects it: the two passes divide
 /// by 2^(2 log2(n) + 5) with eight bits.
+///
+/// Without `QUANTIZE`, the coefficients themselves are the result.
 #[inline(always)]
-fn code<const N: usize>(
+fn code<const N: usize, const QUANTIZE: bool>(
     residual: &[i16; 1024], depth: u32, sum: u32, by: Quantizer, out: &mut [i16; 1024],
 ) -> bool {
     let log2 = N.trailing_zeros();
@@ -196,11 +216,11 @@ fn code<const N: usize>(
     // in the second one to fit into 16.
     let (first, second) = (log2 + depth - 8, log2 + 5);
     // No coefficient is larger than the sum allows: factors are at most 90.
-    if by.drops((sum as u64 * 90 * 90) >> (first + second)) {
+    if QUANTIZE && by.drops((sum as u64 * 90 * 90) >> (first + second)) {
         return false;
     }
     if N == 4 {
-        return four(residual, first, second, by, out);
+        return four::<QUANTIZE>(residual, first, second, by, out);
     }
     let load = |from: &[i16], at: usize| I16x8::load(from[at..at + 8].try_into().unwrap());
     // Frequencies along rows, by columns; so the second pass is the same.
@@ -228,7 +248,7 @@ fn code<const N: usize>(
             }
         }
         let largest = largest.into_iter().max().unwrap_or(0);
-        if by.drops((largest as u64 * 90 + (1 << second)) >> second) {
+        if QUANTIZE && by.drops((largest as u64 * 90 + (1 << second)) >> second) {
             for row in out[k * N..].chunks_exact_mut(N).take(8) {
                 row.fill(0);
             }
@@ -242,7 +262,9 @@ fn code<const N: usize>(
                 v.store((&mut out[(k + i) * N + x..][..8]).try_into().unwrap());
             }
         }
-        any |= quantize(&mut out[k * N..(k + 8) * N], by);
+        if QUANTIZE {
+            any |= quantize(&mut out[k * N..(k + 8) * N], by);
+        }
     }
     any
 }
@@ -300,7 +322,9 @@ static BASIS: [[i16; 32]; 32] = {
 };
 
 #[inline(always)]
-fn four(residual: &[i16; 1024], first: u32, second: u32, by: Quantizer, out: &mut [i16; 1024]) -> bool {
+fn four<const QUANTIZE: bool>(
+    residual: &[i16; 1024], first: u32, second: u32, by: Quantizer, out: &mut [i16; 1024],
+) -> bool {
     let mut block: [[i32; 4]; 4] = std::array::from_fn(|y| std::array::from_fn(|x| residual[y * 4 + x] as i32));
     for shift in [first, second] {
         let mut turned = [[0; 4]; 4];
@@ -320,7 +344,7 @@ fn four(residual: &[i16; 1024], first: u32, second: u32, by: Quantizer, out: &mu
     for (to, v) in out.iter_mut().zip(block.into_iter().flatten()) {
         *to = v as i16;
     }
-    quantize(&mut out[..16], by)
+    QUANTIZE && quantize(&mut out[..16], by)
 }
 
 #[inline(always)]
@@ -335,6 +359,8 @@ fn quantize(values: &mut [i16], by: Quantizer) -> bool {
     }
     any != 0
 }
+
+pub(crate) use with_avx2;
 
 #[cfg(test)]
 mod tests {
