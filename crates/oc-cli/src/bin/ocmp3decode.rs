@@ -12,6 +12,8 @@ use std::env;
 use std::fs;
 use std::process::ExitCode;
 
+use oc_cli::output::check_paths;
+
 fn usage() -> ExitCode {
     eprintln!(
         "usage: ocmp3decode <input.mp3> <output.wav|output.f32> [--float] [--raw] [--no-trim]"
@@ -36,6 +38,10 @@ fn main() -> ExitCode {
         }
     }
 
+    if let Err(error) = check_paths(&args[0], &args[1]) {
+        eprintln!("{}: {error}", args[0]);
+        return ExitCode::FAILURE;
+    }
     let data = match fs::read(&args[0]) {
         Ok(data) => data,
         Err(error) => {
@@ -56,6 +62,10 @@ fn main() -> ExitCode {
     } else {
         samples.len() / pcm.channels
     };
+    if frames == 0 {
+        eprintln!("{}: no sound could be decoded", args[0]);
+        return ExitCode::FAILURE;
+    }
     eprintln!(
         "{}: {} Hz, {} channel(s), {} samples, {:.3} s{}",
         args[0],

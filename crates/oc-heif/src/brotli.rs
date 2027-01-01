@@ -803,7 +803,14 @@ fn apply_transform(transform_id: usize, word: &[u8]) -> Vec<u8> {
 /// Decompress one Brotli stream, returning the output and the number of
 /// input bytes consumed (the stream ends at a byte boundary, with zero fill
 /// bits in the final byte).
+#[cfg(test)]
 pub fn decompress(data: &[u8]) -> Result<(Vec<u8>, usize)> {
+    decompress_at_most(data, usize::MAX)
+}
+
+/// Decompresses one stream, of which more than `limit` bytes are an error.
+/// Returns the bytes that it takes in `data` as well.
+pub fn decompress_at_most(data: &[u8], limit: usize) -> Result<(Vec<u8>, usize)> {
     let mut br = BitReader::new(data);
     let window_bits = read_window_bits(&mut br)?;
     let window_size = (1usize << window_bits) - 16;
@@ -860,6 +867,10 @@ pub fn decompress(data: &[u8]) -> Result<(Vec<u8>, usize)> {
             }
         }
         let mlen = mlen_raw as usize + 1;
+        // A meta-block never makes more than it says.
+        if mlen > limit - out.len() {
+            return berr("data is too long for its picture");
+        }
         if !islast {
             let isuncompressed = br.read_bit()? != 0;
             if isuncompressed {

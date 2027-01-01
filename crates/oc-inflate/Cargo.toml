@@ -1,0 +1,13 @@
+[package]
+name = "oc-inflate"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Dependency free DEFLATE and zlib decompression with a limit"
+
+[lib]
+name = "oc_inflate"
+path = "src/lib.rs"
+
+[dependencies]

@@ -155,7 +155,9 @@ pub fn child_boxes(data: &[u8]) -> Vec<([u8; 4], &[u8])> {
             }
             s => (s, 8usize),
         };
-        if size < header as u64 || p + size as usize > data.len() {
+        // A child ends within its parent. Compared before it becomes a `usize`,
+        // which has 32 bits on some targets.
+        if size < header as u64 || size > (data.len() - p) as u64 {
             break;
         }
         let start = p + header;
