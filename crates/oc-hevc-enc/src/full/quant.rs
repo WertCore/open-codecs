@@ -6,7 +6,7 @@ use oc_hevc::residual::{last_sig_ctx, scan_order, SCAN_VERT};
 use oc_hevc::transform::{add_to_picture, dequantize, Coefficients, Kind};
 
 use super::syntax::{cost, remaining_bits, significance, Models, BIT};
-use crate::kernels::{with_avx2, Pixel};
+use crate::kernels::{with_avx2, Pixel, Quantizer};
 
 const SCALES: [u32; 6] = [26214, 23302, 20560, 18396, 16384, 14564];
 
@@ -42,6 +42,13 @@ impl Block {
         let gain = (1u32 << (15 - self.depth - self.log2)) as f32 * scale.by as f32;
         1.0 / (gain * gain)
     }
+}
+
+/// The dead zone that [`round`] has for blocks predicted from other pictures.
+pub fn quantizer(qp: i32, depth: u32, log2: u32) -> Quantizer {
+    let qp = qp as u32;
+    let shift = 14 + qp / 6 + 15 - depth - log2;
+    Quantizer { scale: SCALES[qp as usize % 6], rounding: 85 << (shift - 9), shift }
 }
 
 with_avx2! {

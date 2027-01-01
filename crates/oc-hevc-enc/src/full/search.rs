@@ -7,7 +7,8 @@ use super::kernels::{sad, satd};
 use super::motion::*;
 use super::syntax::*;
 use super::{Frame, Weights};
-use crate::kernels::Pixel;
+use super::quant::quantizer;
+use crate::kernels::{difference, transform_and_quantize, Pixel};
 use crate::video::PAD;
 
 /// Predicts a component of a block of luma samples into `to`, whose rows are
@@ -166,6 +167,9 @@ impl<'a, T: Pixel> Worker<'a, T> {
 
         // Between samples.
         let motion = |mv: Mv| Motion::one(list, index as i8, mv);
+        if f.tools.fine == 0 {
+            return self.estimate(f, at, known, best, extra, &whole, &motion);
+        }
         let mut fine = (best.0, self.exact(f, at, &motion(best.0)) + price(best.0));
         let around: &[[i32; 2]] = if f.tools.fine > 1 { &SQUARE } else { &CROSS };
         for by in [2, 1] {
@@ -186,6 +190,48 @@ impl<'a, T: Pixel> Worker<'a, T> {
                     break;
                 }
             }
+        }
+        let (bits, near) = rate(fine.0, known);
+        Found { mv: fine.0, near, bits: bits + extra, cost: fine.1 }
+    }
+
+    /// Takes the place between samples where a parabola through the differences
+    /// around the best whole one is lowest, and the better ones next to it.
+    #[allow(clippy::too_many_arguments)]
+    fn estimate(
+        &mut self, f: &Frame<'a, T>, at: Area, known: &[Mv; 2], best: (Mv, u32), extra: u32, whole: &dyn Fn(Mv, u32) -> u32,
+        motion: &dyn Fn(Mv) -> Motion,
+    ) -> Found {
+        let worth = self.worth;
+        let price = |mv: Mv| worth.rough((rate(mv, known).0 + extra) * BIT);
+        let [mx, my] = best.0;
+        let middle = (best.1 - price(best.0)) as f32;
+        let side = |dx: i16, dy: i16| {
+            let mv = at.clamp(f, [mx.saturating_add(dx), my.saturating_add(dy)]);
+            (whole(mv, u32::MAX) - price(mv)) as f32
+        };
+        let quarters = |a: f32, b: f32| {
+            let bend = a + b - 2.0 * middle;
+            if bend <= 0.0 { 0 } else { (2.0 * (a - b) / bend).round().clamp(-3.0, 3.0) as i16 }
+        };
+        let offset = [quarters(side(-4, 0), side(4, 0)), quarters(side(0, -4), side(0, 4))];
+        let guess = at.clamp(f, [mx.saturating_add(offset[0]), my.saturating_add(offset[1])]);
+        let mut fine = (best.0, self.exact(f, at, &motion(best.0)) + price(best.0));
+        let mut tried = |worker: &mut Self, mv: Mv, fine: &mut (Mv, u32)| {
+            let price = price(mv);
+            if mv != best.0 && price < fine.1 {
+                let cost = worker.exact(f, at, &motion(mv)) + price;
+                if cost < fine.1 {
+                    *fine = (mv, cost);
+                }
+            }
+        };
+        tried(self, guess, &mut fine);
+        // A step back towards each axis, and one on.
+        let center = fine.0;
+        for [dx, dy] in [[1, 0], [-1, 0], [0, 1], [0, -1]] {
+            let mv = at.clamp(f, [center[0].saturating_add(dx), center[1].saturating_add(dy)]);
+            tried(self, mv, &mut fine);
         }
         let (bits, near) = rate(fine.0, known);
         Found { mv: fine.0, near, bits: bits + extra, cost: fine.1 }
@@ -395,7 +441,13 @@ impl<'a, T: Pixel> Worker<'a, T> {
             let (ranked, _) = self.ranked(f, at, &place);
             whole = ranked[0].0;
             cu.pu[0] = Pu { motion: ranked[0].2, merge: Some(ranked[0].1), ..Pu::default() };
-            // Hardly anything is left to code of it then.
+            // Nothing is left to code of it then.
+            let step = 2f32.powf((worth.scaled[0] - 4) as f32 / 6.0);
+            if whole as f32 <= (size * size) as f32 * step * 0.5 && self.vanishes(f, at, &ranked[0].2) {
+                cu.skip = true;
+                self.decided(f, x, y, &cu);
+                return whole;
+            }
             let still = (size * size) as u64 * worth.differences * f.tools.still >> 16;
             if whole as u64 > still {
                 let (pu, cost) = self.motion(f, at, &place, true);
@@ -428,6 +480,27 @@ impl<'a, T: Pixel> Worker<'a, T> {
             return whole;
         }
         sum
+    }
+
+    /// Whether quantisation leaves nothing of the difference to a prediction.
+    fn vanishes(&mut self, f: &Frame<'a, T>, at: Area, motion: &Motion) -> bool {
+        for c in 0..3 {
+            let sub = (c > 0) as usize;
+            let (size, n) = (at.w >> sub, (at.w >> sub).min(32));
+            let (source, stride) = f.source_at(c, at.x >> sub, at.y >> sub);
+            predict(f, &mut self.scratch, c, (at.x, at.y), (at.w, at.h), motion, &mut self.prediction[c]);
+            for y in (0..size).step_by(n) {
+                for x in (0..size).step_by(n) {
+                    let (from, made) = (&source[y * stride + x..], &self.prediction[c][y * ROW + x..]);
+                    let sum = difference(from, stride, made, ROW, n, &mut self.buffers.residual);
+                    let by = quantizer(self.worth.scaled[c], f.depth, n.trailing_zeros());
+                    if transform_and_quantize(&self.buffers.residual, n, f.depth, sum, by, &mut self.buffers.other) {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
     }
 
     fn decided(&mut self, f: &Frame<'a, T>, x: usize, y: usize, cu: &Cu) {
@@ -464,7 +537,12 @@ impl<'a, T: Pixel> Worker<'a, T> {
             return;
         }
         self.forget_best(log2);
-        let mut cu = Cu { bypass: f.rules.bypass, ..cu };
+        if cu.skip && !*changed {
+            self.skip(f, x, y, cu);
+            self.commit(f, x, y, log2);
+            return;
+        }
+        let mut cu = Cu { skip: false, bypass: f.rules.bypass, ..cu };
         if *changed {
             cu.pu[0] = self.tell(f, x, y, size, &cu.pu[0].motion);
         }

@@ -205,7 +205,7 @@ pub struct Buffers<T> {
     pub residual: [i16; 1024],
     coefficients: [i16; 1024],
     scaled: [i16; 1024],
-    other: [i16; 1024],
+    pub other: [i16; 1024],
     choices: quant::Choices,
     pub block: [T; 1024],
 }
@@ -475,6 +475,28 @@ impl<'a, T: Pixel> Worker<'a, T> {
         trial.models = models;
         self.keep_better(d, trial);
         cost
+    }
+
+    /// Takes a block as it is predicted, without a residual.
+    pub fn skip(&mut self, f: &Frame<'a, T>, x: usize, y: usize, mut cu: Cu) {
+        let log2 = cu.log2;
+        let size = 1usize << log2;
+        let d = log2 as usize - 3;
+        let mut trial = self.trials[d][1].take().expect("nobody else has it");
+        for c in 0..3 {
+            let at = (self.near.x + x, self.near.y + y);
+            predict(f, &mut self.scratch, c, at, (size, size), &cu.pu[0].motion, &mut trial.made[c]);
+        }
+        cu.qp = self.worth.qp as i8;
+        cu.skip_ctx = self.skip_ctx(x, y);
+        trial.cu = cu;
+        trial.tu[..1 << (2 * (log2 - 2))].fill(log2.min(f.rules.max_tb) as u16);
+        let mut counter = Counter::new(self.models);
+        write_block(&mut counter, &f.rules, &cu, false);
+        trial.cost = 0;
+        trial.models = counter.models;
+        trial.later = false;
+        self.keep_better(d, trial);
     }
 
     fn keep_better(&mut self, d: usize, trial: Box<Trial<T>>) {

@@ -287,7 +287,7 @@ fn tools(preset: Preset) -> Tools {
         both: true,
         both_rounds: [0, 0, 1, 1, 2, 4][level],
         reach: [8, 16, 16, 32, 64, 64][level],
-        fine: [0, 1, 1, 1, 2, 3][level],
+        fine: [0, 0, 1, 1, 2, 3][level],
         quick: !at(Preset::Fast),
         still: std::env::var("STILL").ok().and_then(|v| v.parse().ok()).unwrap_or(64),
         optimise: at(Preset::Faster),

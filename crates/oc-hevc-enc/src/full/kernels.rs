@@ -15,24 +15,9 @@ with_avx2! {
 #[inline(always)]
 fn sad_body<T: Pixel>(a: &[T], a_stride: usize, b: &[T], b_stride: usize, w: usize, h: usize, limit: u32) -> u32 {
     let mut sum = 0;
-    let (a, b) = (a.chunks(a_stride), b.chunks(b_stride));
-    for (y, (a, b)) in a.zip(b).take(h).enumerate() {
-        let (a, b) = (&a[..w], &b[..w]);
-        macro_rules! parts {
-            ($a:expr, $b:expr, $n:literal) => {
-                for (a, b) in $a.chunks_exact($n).zip($b.chunks_exact($n)) {
-                    sum += T::row_sad::<$n>(a.try_into().unwrap(), b.try_into().unwrap());
-                }
-            };
-        }
-        let whole = w / 16 * 16;
-        parts!(a[..whole], b[..whole], 16);
-        if whole < w {
-            let eight = whole + (w - whole) / 8 * 8;
-            parts!(a[whole..eight], b[whole..eight], 8);
-            parts!(a[eight..], b[eight..], 4);
-        }
-        if y % 8 == 7 && sum > limit {
+    for y in (0..h).step_by(16) {
+        sum += T::block_sad(&a[y * a_stride..], a_stride, &b[y * b_stride..], b_stride, w, (h - y).min(16));
+        if sum > limit {
             break;
         }
     }
