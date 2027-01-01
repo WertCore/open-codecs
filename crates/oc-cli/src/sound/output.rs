@@ -17,6 +17,9 @@ pub struct Format {
 /// What the header says of the length where it cannot be corrected at the end.
 const ENDLESS: u64 = 0xFFFF_0000;
 
+/// Bytes for one write. With few at a time most of the time goes into the writing.
+const BUFFER: usize = 256 << 10;
+
 /// The most files for one input. A small one can change its format very often.
 const MOST_PARTS: u32 = 100;
 
@@ -164,7 +167,7 @@ impl Writer {
             self.parts += 1;
             self.can_seek = file.stream_position().is_ok();
             let length = if self.can_seek { 0 } else { ENDLESS };
-            let mut file = BufWriter::new(file);
+            let mut file = BufWriter::with_capacity(BUFFER, file);
             file.write_all(&self.header(length).unwrap_or_default())?;
             self.file = Some(file);
         }
