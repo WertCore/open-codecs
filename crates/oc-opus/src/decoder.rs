@@ -143,6 +143,9 @@ impl Decoder {
 
     /// Makes the channels of the file from `samples` of those that were decoded.
     fn mix(&self, samples: usize, out: &mut Vec<f32>) {
+        if samples == 0 {
+            return;
+        }
         let (channels, coupled) = (self.head.channels, self.head.coupled);
         let start = out.len();
         out.resize(start + samples * channels, 0.0);
