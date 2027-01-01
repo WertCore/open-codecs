@@ -491,7 +491,7 @@ mod tests {
 
     #[test]
     fn a_large_ordered_codebook_is_built_at_once() {
-        // 2^19 entries of 19 bits: looking for each place from the top took hours.
+        // 2^19 entries of 19 bits: the time must not grow with their square.
         let mut w = Writer::new();
         w.w(0x564342, 24);
         w.w(1, 16);
