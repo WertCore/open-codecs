@@ -5,8 +5,8 @@
 # demuxer cannot identify private-data VP9/AV1 tracks, so those are
 # remuxed bit-for-bit from MKVs with FFmpeg and the MKV decode is the
 # oracle.  Audio cases compare f32 samples after alignment (AAC priming /
-# MP3 delay), tolerance 1e-4.  Named rejections cover 192-byte M2TS and
-# 204-byte Reed-Solomon framing, truncation and an unsupported audio codec.
+# MP3 delay), tolerance 1e-4.  192-byte M2TS packets must decode like the
+# plain ones.  Named rejections cover 204-byte Reed-Solomon framing, truncation and an unsupported audio codec.
 $ErrorActionPreference='Continue'
 $root = Split-Path -Parent $PSScriptRoot
 $ff = Join-Path $root '.tools\ff\ffmpeg-9.1-essentials_build\bin\ffmpeg.exe'
@@ -143,11 +143,18 @@ if ($LASTEXITCODE -eq 0 -and $out -match 'MPEG-2 transport stream' -and $out -ma
   $fail++; Write-Output ('FAIL ocprobe-ts :: exit {0}, output: {1}' -f $LASTEXITCODE, (First $out))
 }
 
-# --- named rejections ---
+# --- 192-byte packets ---
 $m2ts = Join-Path $ts 'hevc.m2ts'
 New-M2ts $hevc $m2ts
-Expect-Fail 'reject-m2ts-192' @($ocdec, $m2ts, (Join-Path $ts 'unused.yuv')) '192-byte packets (M2TS timecode prefix)'
-Expect-Fail 'reject-m2ts-probe' @($probe, $m2ts) '192-byte packets (M2TS timecode prefix)'
+$oc = Join-Path $ts 'm2ts.oc.yuv'
+$out = & $ocdec $m2ts $oc 2>&1 | Out-String
+if ($LASTEXITCODE -eq 0 -and (Same-Bytes (Join-Path $ts 'hevc.ref.yuv') $oc)) { $pass++; Write-Output 'PASS m2ts-192' }
+else { $fail++; Write-Output ('FAIL m2ts-192 :: {0}' -f (First $out)) }
+$out = & $probe $m2ts 2>&1 | Out-String
+if ($LASTEXITCODE -eq 0 -and $out -match '192-byte packets') { $pass++; Write-Output 'PASS m2ts-probe' }
+else { $fail++; Write-Output ('FAIL m2ts-probe :: {0}' -f (First $out)) }
+
+# --- named rejections ---
 $rs204 = Join-Path $ts 'aac.rs204.ts'
 New-Ts204 $aac $rs204
 Expect-Fail 'reject-rs-204' @($aud, $rs204, (Join-Path $ts 'unused.f32'), '--raw') '204-byte packets (Reed-Solomon parity)'

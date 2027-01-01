@@ -87,6 +87,9 @@ fn main() -> ExitCode {
         return usage();
     }
     let input = files.remove(0);
+    if let Some(error) = files.first().and_then(|file| oc_cli::output::check_paths(&input, file).err()) {
+        return fail(format!("{input}: {error}"));
+    }
     let mut output = Output::new(files.pop(), limit);
 
     // Named directly: the registry would link every other codec too.
@@ -197,7 +200,7 @@ fn main() -> ExitCode {
         if track.codec_id != "V_MJPEG" {
             return fail(format!("video track is {}, not V_MJPEG", track.codec_id));
         }
-        let config = match codec.parse_config(track.codec_private) {
+        let config = match codec.parse_config(&track.codec_private) {
             Ok(config) => config,
             Err(error) => return fail(error),
         };
@@ -211,8 +214,16 @@ fn main() -> ExitCode {
             Some(i) => i,
             None => return fail("video track missing from track list"),
         };
+        let mut frames = match movie.frame_decoder(tix) {
+            Ok(frames) => frames,
+            Err(error) => return fail(format!("{input}: {error}")),
+        };
         for sample in movie.samples.iter().filter(|s| s.track == tix && !s.discardable) {
-            feed!(sample.data);
+            let frame = match frames.decode(sample.stored) {
+                Ok(frame) => frame,
+                Err(error) => return fail(error),
+            };
+            feed!(&frame);
             if output.full() {
                 break;
             }
@@ -291,8 +302,7 @@ fn main() -> ExitCode {
             Err(error) => return fail(error),
         }
     }
-    // Also if there was no frame.
-    if let Err(error) = output.open() {
+    if let Err(error) = output.finish() {
         return fail(error);
     }
     let seconds = start.elapsed().as_secs_f64();

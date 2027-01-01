@@ -4,6 +4,7 @@
 //! samples are read on demand, which keeps memory flat for multi-gigabyte files.
 
 pub mod bytes;
+mod fragment;
 pub mod hvcc;
 pub mod mux;
 
@@ -11,9 +12,21 @@ use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 
 use bytes::{find_child, find_children, fourcc, Buf};
+use fragment::Fragments;
 use hvcc::SampleEntry;
 
 pub type Result<T> = io::Result<T>;
+
+/// One `elst` entry: a presentation edit for a track.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Edit {
+    /// Duration of the edit in movie timescale units (0 means "until next edit").
+    pub segment_duration: u64,
+    /// Start of the edit in the track's media timescale; -1 is an empty edit.
+    pub media_time: i64,
+    pub rate_integer: i16,
+    pub rate_fraction: i16,
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct Track {
@@ -22,6 +35,9 @@ pub struct Track {
     pub enabled: bool,
     pub width: u32,
     pub height: u32,
+    /// Display rotation from the `tkhd` matrix, clockwise, in degrees
+    /// (`0`, `90`, `180` or `270`).  The coded samples are unrotated.
+    pub rotation: u16,
     pub timescale: u32,
     pub duration: u64,
     pub sample_entry: Option<SampleEntry>,
@@ -32,6 +48,17 @@ pub struct Track {
     pub stsc: Vec<(u32, u32, u32)>,
     pub stss: Vec<u32>,
     pub default_sample_size: u32,
+    /// How many samples of `default_sample_size` the file says and has room for.
+    /// Raw audio has one for each point in time, and `stsz` has no more than ten
+    /// million of them.
+    pub constant_samples: u64,
+    /// Edit list (`edts`/`elst`) in file order; empty when the track has none.
+    pub edit_list: Vec<Edit>,
+    /// Decode time of the first sample. Only a file that is a piece of a
+    /// longer fragmented one starts later than at 0.
+    pub start: u64,
+    /// Samples that the tables had at their end but the file does not have.
+    pub missing: usize,
 }
 
 impl Track {
@@ -55,7 +82,7 @@ impl Track {
         self.stts
             .iter()
             .map(|(count, delta)| *count as u64 * *delta as u64)
-            .sum()
+            .fold(0, u64::saturating_add)
     }
 
     /// Composition offset of the first sample, in track timescale units.
@@ -100,6 +127,48 @@ impl Track {
         frames * 1e9 * 1e-9 * self.timescale as f64 / ticks
     }
 
+    /// Drops the samples at the end that are not, or not all, in a file of
+    /// `length` bytes: those of a file that was cut off. One in between stays,
+    /// so that the others keep their times.
+    fn drop_missing(&mut self, length: u64) {
+        // `sample_table`, without the memory for it.
+        let (mut sample, mut count, mut spc) = (0, 0, 0);
+        let mut runs = self.stsc.iter().peekable();
+        for (index, &chunk) in self.stco.iter().enumerate() {
+            while let Some(run) = runs.next_if(|run| run.0 as usize <= index + 1) {
+                spc = run.1 as usize;
+            }
+            let left = &self.stsz[sample..];
+            let mut offset = chunk;
+            for &size in &left[..spc.min(left.len())] {
+                offset = offset.saturating_add(size.into());
+                sample += 1;
+                if offset <= length {
+                    count = sample;
+                }
+            }
+        }
+        if count == sample {
+            return;
+        }
+        self.missing = self.stsz.len() - count;
+        self.stsz.truncate(count);
+        cut_runs(&mut self.stts, count);
+        cut_runs(&mut self.ctts, count);
+        // The numbers start at 1.
+        self.stss.retain(|&number| number as usize <= count);
+    }
+
+    /// Sizes that no file of `length` bytes can have become 0, so that nobody
+    /// reserves the memory for such a sample.
+    fn limit_sizes(&mut self, length: u64) {
+        for size in &mut self.stsz {
+            if u64::from(*size) > length {
+                *size = 0;
+            }
+        }
+    }
+
     pub fn samples_per_chunk(&self, chunk: u32) -> u32 {
         let mut spc = 0;
         for &(first, count, _) in &self.stsc {
@@ -119,8 +188,16 @@ impl Track {
             return out;
         }
         let mut sample = 0usize;
+        let mut runs = self.stsc.iter().peekable();
+        let mut spc = 0;
         for (idx, &chunk_off) in self.stco.iter().enumerate() {
-            let spc = self.samples_per_chunk(idx as u32 + 1);
+            while let Some(&&(first, count, _)) = runs.peek() {
+                if first as usize > idx + 1 {
+                    break;
+                }
+                spc = count;
+                runs.next();
+            }
             let mut off = chunk_off;
             for _ in 0..spc {
                 if sample >= self.stsz.len() {
@@ -128,7 +205,7 @@ impl Track {
                 }
                 let size = self.stsz[sample];
                 out.push((off, size));
-                off += size as u64;
+                off = off.saturating_add(size as u64);
                 sample += 1;
             }
         }
@@ -179,6 +256,15 @@ impl Movie {
     }
 }
 
+/// Cuts a table of runs off after `count` samples.
+fn cut_runs<T>(runs: &mut Vec<(u32, T)>, mut count: usize) {
+    runs.retain_mut(|(run, _)| {
+        *run = (*run).min(u32::try_from(count).unwrap_or(u32::MAX));
+        count -= *run as usize;
+        *run > 0
+    });
+}
+
 /// A random-access source of bytes, so the same box walker serves both a
 /// file on disk (streaming, flat memory for multi-gigabyte video) and a
 /// buffer already in memory (which is what audio callers have).
@@ -187,16 +273,13 @@ trait Source {
     fn read_range(&mut self, offset: u64, len: usize) -> Result<Vec<u8>>;
 }
 
-impl Source for File {
+impl Source for &mut File {
     fn size(&self) -> u64 {
         self.metadata().map(|m| m.len()).unwrap_or(0)
     }
 
     fn read_range(&mut self, offset: u64, len: usize) -> Result<Vec<u8>> {
-        self.seek(SeekFrom::Start(offset))?;
-        let mut data = vec![0u8; len];
-        self.read_exact(&mut data)?;
-        Ok(data)
+        read_at(self, offset, len)
     }
 }
 
@@ -215,8 +298,40 @@ impl Source for &[u8] {
 }
 
 pub fn open(path: &str) -> Result<Movie> {
-    let file = File::open(path)?;
-    walk(file, path.to_string())
+    let mut file = File::open(path)?;
+    walk(&mut file, path.to_string())
+}
+
+/// Parse a file that is open already. The name in the result is empty.
+pub fn open_file(file: &mut File) -> Result<Movie> {
+    walk(file, String::new())
+}
+
+/// Parse whatever can be read and sought in.
+pub fn read(source: &mut (impl Read + Seek)) -> Result<Movie> {
+    let size = source.seek(SeekFrom::End(0))?;
+    walk(Stream { source, size }, String::new())
+}
+
+struct Stream<'a, T> {
+    source: &'a mut T,
+    size: u64,
+}
+
+impl<T: Read + Seek> Source for Stream<'_, T> {
+    fn size(&self) -> u64 {
+        self.size
+    }
+
+    fn read_range(&mut self, offset: u64, len: usize) -> Result<Vec<u8>> {
+        if offset.saturating_add(len as u64) > self.size {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        self.source.seek(SeekFrom::Start(offset))?;
+        let mut buf = vec![0; len];
+        self.source.read_exact(&mut buf)?;
+        Ok(buf)
+    }
 }
 
 /// Parse a complete MP4 file that is already in memory.
@@ -232,8 +347,14 @@ fn walk<S: Source>(mut src: S, path: String) -> Result<Movie> {
         ..Default::default()
     };
 
+    let mut room = ConstantSizes {
+        file_size,
+        left: 10_000_000,
+    };
+    let mut fragments = None;
+    let (mut media, mut items) = (false, false);
     let mut pos = 0u64;
-    while pos + 8 <= file_size {
+    while pos.checked_add(8).is_some_and(|end| end <= file_size) {
         let header = src.read_range(pos, 8)?;
         let mut size = u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as u64;
         let typ = [header[4], header[5], header[6], header[7]];
@@ -253,29 +374,140 @@ fn walk<S: Source>(mut src: S, path: String) -> Result<Movie> {
         if size < header_len {
             break;
         }
-        movie.top_level.push((fourcc(&typ), pos, size));
+        let len = usize::try_from(size - header_len);
+        let len = len.map_err(|_| bytes::err("box larger than the address space"));
+        media |= matches!(&typ, b"mdat" | b"moof");
+        items |= &typ == b"meta";
+        if movie.top_level.len() < MAX_LISTED {
+            movie.top_level.push((fourcc(&typ), pos, size));
+        }
         if &typ == b"ftyp" && size >= 16 {
-            let data = src.read_range(pos + header_len, (size - header_len) as usize)?;
+            let data = src.read_range(pos + header_len, len?)?;
             let mut b = Buf::new(&data);
             movie.major_brand = fourcc(&b.fourcc()?);
             b.u32()?;
-            while b.remaining() >= 4 {
+            while b.remaining() >= 4 && movie.compatible_brands.len() < MAX_BRANDS {
                 movie.compatible_brands.push(fourcc(&b.fourcc()?));
             }
-        } else if &typ == b"moov" {
+        } else if &typ == b"moov" && movie.moov_size == 0 {
+            // ISO/IEC 14496-12, 8.2.1: a file has exactly one.
             movie.moov_offset = pos;
             movie.moov_size = size;
-            let data = src.read_range(pos + header_len, (size - header_len) as usize)?;
-            parse_moov(&data, &mut movie);
-        } else if &typ == b"mdat" {
+            if size > file_size - pos {
+                return Err(bytes::err("the file ends in its movie header (moov)"));
+            }
+            let data = src.read_range(pos + header_len, len?)?;
+            let inflated = inflate_moov(&data)?;
+            let data = inflated.as_deref().unwrap_or(&data);
+            parse_moov(data, &mut movie, &mut room);
+            fragments = Some(Fragments::new(data, &movie));
+        } else if &typ == b"moof" {
+            // A cut off one is the last, and the rest of it is not there either.
+            let whole = size <= (file_size - pos).min(MAX_MOOF);
+            if let (Some(fragments), true) = (&mut fragments, whole) {
+                let data = src.read_range(pos + header_len, len?)?;
+                fragments.add(&data, pos, &mut movie, &mut room);
+            }
+        } else if &typ == b"mdat" && movie.mdat_ranges.len() < MAX_LISTED {
             movie.mdat_ranges.push((pos + header_len, size - header_len));
         }
-        pos += size;
+        pos = pos.saturating_add(size);
+    }
+    // Files of still images have media and no movie.
+    if movie.moov_size == 0 && media && !items {
+        return Err(bytes::err(
+            "the file has no movie header (moov): it was cut off or never finished",
+        ));
+    }
+    if let Some(fragments) = fragments {
+        fragments.finish(&mut movie);
+    }
+    for track in &mut movie.tracks {
+        track.drop_missing(file_size);
+        track.limit_sizes(file_size);
     }
     Ok(movie)
 }
 
-fn parse_moov(data: &[u8], movie: &mut Movie) {
+fn edit_list(trak: &[u8]) -> Vec<Edit> {
+    let mut edits = Vec::new();
+    let elst = find_child(trak, "edts").and_then(|edts| find_child(edts, "elst"));
+    let mut b = Buf::new(elst.unwrap_or_default());
+    let Ok((version, _)) = b.full_box() else {
+        return edits;
+    };
+    let count = b.u32().unwrap_or(0);
+    let size = if version == 1 { 20 } else { 12 };
+    for _ in 0..count.min(b.remaining() as u32 / size) {
+        let (segment_duration, media_time) = if version == 1 {
+            (b.u64().unwrap_or(0), b.u64().unwrap_or(0) as i64)
+        } else {
+            (b.u32().unwrap_or(0) as u64, b.u32().unwrap_or(0) as i32 as i64)
+        };
+        edits.push(Edit {
+            segment_duration,
+            media_time,
+            rate_integer: b.u16().unwrap_or(0) as i16,
+            rate_fraction: b.u16().unwrap_or(0) as i16,
+        });
+    }
+    edits
+}
+
+/// The most tracks of a file; the rest are left out.
+const MAX_TRACKS: usize = 1000;
+/// The most boxes of a file that [`Movie::top_level`] and `mdat_ranges` list,
+/// and the most brands.
+const MAX_LISTED: usize = 1_000_000;
+const MAX_BRANDS: usize = 1000;
+/// The largest header of a fragment, which has the entries of a few seconds, and
+/// the largest movie header that comes out of a compressed one.
+const MAX_MOOF: u64 = 64 << 20;
+const MAX_INFLATED: usize = 64 << 20;
+
+/// What the samples of tables with one size for all may take. Other tables have
+/// entries in the file; these are only a number, which can be anything, in any
+/// number of tracks. There is one of these to a file.
+struct ConstantSizes {
+    file_size: u64,
+    /// Samples that all tracks together may still have.
+    left: usize,
+}
+
+impl ConstantSizes {
+    /// How many of `count` samples of `size` bytes to believe in.
+    fn take(&mut self, count: u32, size: u32) -> usize {
+        let fit = self.file_size / u64::from(size.max(1));
+        let count = self.left.min(count as usize).min(usize::try_from(fit).unwrap_or(usize::MAX));
+        self.left -= count;
+        count
+    }
+}
+
+/// QuickTime can compress the movie header: then it only has a `cmov` with the
+/// method in `dcom`, and in `cmvd` the size and the data of the real one.
+fn inflate_moov(data: &[u8]) -> Result<Option<Vec<u8>>> {
+    let Some(cmov) = find_child(data, "cmov") else {
+        return Ok(None);
+    };
+    let method = find_child(cmov, "dcom").and_then(|dcom| dcom.get(..4));
+    if method != Some(b"zlib") {
+        return Err(bytes::err("unsupported: a movie header that is not compressed with zlib"));
+    }
+    let cmvd = find_child(cmov, "cmvd").unwrap_or_default();
+    let mut b = Buf::new(cmvd);
+    let size = b.u32()? as usize;
+    if size > MAX_INFLATED {
+        return Err(bytes::err("unsupported: a compressed movie header of over 64 MB"));
+    }
+    let (movie, _) = oc_inflate::zlib(b.rest(), size).map_err(|failed| bytes::err(failed.reason))?;
+    match find_child(&movie, "moov") {
+        Some(moov) => Ok(Some(moov.to_vec())),
+        None => Err(bytes::err("the compressed movie header has no movie in it")),
+    }
+}
+
+fn parse_moov(data: &[u8], movie: &mut Movie, room: &mut ConstantSizes) {
     if let Some(mvhd) = find_child(data, "mvhd") {
         let mut b = Buf::new(mvhd);
         if let Ok((version, _)) = b.full_box() {
@@ -292,14 +524,31 @@ fn parse_moov(data: &[u8], movie: &mut Movie) {
             }
         }
     }
-    for trak in find_children(data, "trak") {
-        if let Some(track) = parse_trak(trak) {
+    for trak in find_children(data, "trak").into_iter().take(MAX_TRACKS) {
+        if let Some(track) = parse_trak(trak, room) {
             movie.tracks.push(track);
         }
     }
 }
 
-fn parse_trak(data: &[u8]) -> Option<Track> {
+/// Clockwise display rotation in degrees from the `a`/`b` entries of a
+/// `tkhd` transform matrix.  Anything that is not a right angle is
+/// treated as unrotated (the player only supports right angles).
+fn display_rotation(a: i32, b: i32) -> u16 {
+    if a == 0 && b == 0 {
+        return 0;
+    }
+    let degrees = (b as f64).atan2(a as f64).to_degrees();
+    let rounded = ((degrees.round() as i32) % 360 + 360) % 360;
+    match rounded {
+        90 => 90,
+        180 => 180,
+        270 => 270,
+        _ => 0,
+    }
+}
+
+fn parse_trak(data: &[u8], room: &mut ConstantSizes) -> Option<Track> {
     let mut track = Track::default();
     if let Some(tkhd) = find_child(data, "tkhd") {
         let mut b = Buf::new(tkhd);
@@ -309,20 +558,25 @@ fn parse_trak(data: &[u8]) -> Option<Track> {
                 let _ = b.u64();
                 let _ = b.u64();
                 track.id = b.u32().unwrap_or(0);
+                let _ = b.skip(4); // reserved
+                let _ = b.skip(8); // duration
             } else {
                 let _ = b.u32();
                 let _ = b.u32();
                 track.id = b.u32().unwrap_or(0);
+                let _ = b.skip(4); // reserved
+                let _ = b.skip(4); // duration
             }
-            let _ = b.skip(4);
-            let _ = b.skip(8);
-            let _ = b.skip(6);
-            let _ = b.skip(2);
-            let _ = b.skip(2);
-            let _ = b.skip(2);
-            let _ = b.skip(36);
+            let _ = b.skip(8); // reserved
+            let _ = b.skip(8); // layer, alternate group, volume, reserved
+            // Matrix rows: [a b u; c d v; x y w] in 16.16 fixed point.
+            // atan2(b, a) is the clockwise display rotation.
+            let a = b.u32().unwrap_or(0) as i32;
+            let bb = b.u32().unwrap_or(0) as i32;
+            let _ = b.skip(28); // u, c, d, v, x, y, w
             track.width = b.u32().unwrap_or(0) >> 16;
             track.height = b.u32().unwrap_or(0) >> 16;
+            track.rotation = display_rotation(a, bb);
         }
     }
     let mdia = find_child(data, "mdia")?;
@@ -361,7 +615,11 @@ fn parse_trak(data: &[u8]) -> Option<Track> {
             } else {
                 &first[4..]
             };
-            if let Ok(entry) = SampleEntry::parse(body) {
+            let entry = match &track.handler {
+                b"soun" => SampleEntry::parse_sound(body),
+                _ => SampleEntry::parse(body),
+            };
+            if let Ok(entry) = entry {
                 if entry.width != 0 {
                     track.width = entry.width as u32;
                 }
@@ -376,7 +634,7 @@ fn parse_trak(data: &[u8]) -> Option<Track> {
         let mut b = Buf::new(stts);
         let _ = b.full_box();
         let count = b.u32().unwrap_or(0);
-        for _ in 0..count.min(1_000_000) {
+        for _ in 0..count.min(b.remaining() as u32 / 8) {
             let n = b.u32().unwrap_or(0);
             let d = b.u32().unwrap_or(0);
             track.stts.push((n, d));
@@ -386,7 +644,7 @@ fn parse_trak(data: &[u8]) -> Option<Track> {
         let mut b = Buf::new(ctts);
         if let Ok((version, _)) = b.full_box() {
             let count = b.u32().unwrap_or(0);
-            for _ in 0..count.min(1_000_000) {
+            for _ in 0..count.min(b.remaining() as u32 / 8) {
                 let n = b.u32().unwrap_or(0);
                 let d = b.u32().unwrap_or(0);
                 track.ctts.push((n, if version == 1 { d as i32 } else { d as i32 }));
@@ -400,13 +658,14 @@ fn parse_trak(data: &[u8]) -> Option<Track> {
         let count = b.u32().unwrap_or(0);
         track.default_sample_size = default_size;
         if default_size == 0 {
-            for _ in 0..count.min(50_000_000) {
+            for _ in 0..count.min(b.remaining() as u32 / 4) {
                 track.stsz.push(b.u32().unwrap_or(0));
             }
         } else {
-            for _ in 0..count.min(50_000_000) {
-                track.stsz.push(default_size);
-            }
+            // Raw audio has one sample for each point in time. Longer tables
+            // of it take more memory than anyone wants to spend.
+            track.constant_samples = u64::from(count).min(room.file_size / u64::from(default_size));
+            track.stsz.resize(room.take(count, default_size), default_size);
         }
     }
     if let Some(stz2) = find_child(stbl, "stz2") {
@@ -414,25 +673,25 @@ fn parse_trak(data: &[u8]) -> Option<Track> {
         let _ = b.full_box();
         let _ = b.u24();
         let field_size = b.u8().unwrap_or(4);
-        let count = b.u32().unwrap_or(0);
-        for _ in 0..count.min(50_000_000) {
-            let v = match field_size {
-                4 => {
-                    let byte = b.u8().unwrap_or(0);
-                    (byte >> 4) as u32
-                }
-                8 => b.u8().unwrap_or(0) as u32,
-                16 => b.u16().unwrap_or(0) as u32,
-                _ => 0,
-            };
-            track.stsz.push(v);
-        }
+        let count = b.u32().unwrap_or(0) as usize;
+        let bytes = b.rest();
+        let sizes: Vec<u32> = match field_size {
+            // Two to a byte, the first one in the high bits.
+            4 => bytes.iter().flat_map(|&v| [u32::from(v >> 4), u32::from(v & 15)]).collect(),
+            8 => bytes.iter().map(|&v| u32::from(v)).collect(),
+            16 => bytes
+                .chunks_exact(2)
+                .map(|v| u32::from(u16::from_be_bytes([v[0], v[1]])))
+                .collect(),
+            _ => Vec::new(),
+        };
+        track.stsz.extend(sizes.into_iter().take(count));
     }
     if let Some(stco) = find_child(stbl, "stco") {
         let mut b = Buf::new(stco);
         let _ = b.full_box();
         let count = b.u32().unwrap_or(0);
-        for _ in 0..count.min(50_000_000) {
+        for _ in 0..count.min(b.remaining() as u32 / 4) {
             track.stco.push(b.u32().unwrap_or(0) as u64);
         }
     }
@@ -440,7 +699,7 @@ fn parse_trak(data: &[u8]) -> Option<Track> {
         let mut b = Buf::new(co64);
         let _ = b.full_box();
         let count = b.u32().unwrap_or(0);
-        for _ in 0..count.min(50_000_000) {
+        for _ in 0..count.min(b.remaining() as u32 / 8) {
             track.stco.push(b.u64().unwrap_or(0));
         }
     }
@@ -448,7 +707,7 @@ fn parse_trak(data: &[u8]) -> Option<Track> {
         let mut b = Buf::new(stsc);
         let _ = b.full_box();
         let count = b.u32().unwrap_or(0);
-        for _ in 0..count.min(1_000_000) {
+        for _ in 0..count.min(b.remaining() as u32 / 12) {
             let first = b.u32().unwrap_or(1);
             let spc = b.u32().unwrap_or(0);
             let desc = b.u32().unwrap_or(1);
@@ -459,17 +718,25 @@ fn parse_trak(data: &[u8]) -> Option<Track> {
         let mut b = Buf::new(stss);
         let _ = b.full_box();
         let count = b.u32().unwrap_or(0);
-        for _ in 0..count.min(50_000_000) {
+        for _ in 0..count.min(b.remaining() as u32 / 4) {
             track.stss.push(b.u32().unwrap_or(0));
         }
     }
+    track.edit_list = edit_list(data);
     Some(track)
 }
 
+/// Reads `len` bytes. Fewer are an error, for which no memory is reserved.
 pub fn read_at(file: &mut File, offset: u64, len: usize) -> Result<Vec<u8>> {
     file.seek(SeekFrom::Start(offset))?;
-    let mut buf = vec![0u8; len];
-    file.read_exact(&mut buf)?;
+    let mut buf = Vec::new();
+    if len <= 1 << 20 || offset.saturating_add(len as u64) <= file.metadata()?.len() {
+        buf.reserve_exact(len);
+    }
+    file.take(len as u64).read_to_end(&mut buf)?;
+    if buf.len() < len {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
     Ok(buf)
 }
 
@@ -500,4 +767,19 @@ pub fn sample_nals(data: &[u8], entry: &SampleEntry) -> Vec<Vec<u8>> {
         .into_iter()
         .map(|n| n.to_vec())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::display_rotation;
+
+    #[test]
+    fn tkhd_matrix_rotation_right_angles() {
+        assert_eq!(display_rotation(0x0001_0000, 0), 0);
+        assert_eq!(display_rotation(0x0001_0000, 0x0001_0000), 0);
+        assert_eq!(display_rotation(0, 0x0001_0000), 90);
+        assert_eq!(display_rotation(-0x0001_0000, 0), 180);
+        assert_eq!(display_rotation(0, -0x0001_0000), 270);
+        assert_eq!(display_rotation(0, 0), 0);
+    }
 }

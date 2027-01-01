@@ -43,6 +43,7 @@ fn run() -> Result<()> {
     {
         usage();
     }
+    oc_cli::output::check_paths(&args[1], &args[2])?;
     let data = std::fs::read(&args[1])?;
     let nals = split_annex_b(&data);
     if nals.is_empty() {

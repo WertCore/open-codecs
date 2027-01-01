@@ -19,6 +19,8 @@ use std::fs;
 use std::io::Write;
 use std::process::ExitCode;
 
+use oc_cli::output::check_paths;
+
 fn usage() -> ExitCode {
     eprintln!("usage: ocproresdecode <input.mov|input.raw> <output.yuv> [--frames N]");
     ExitCode::from(2)
@@ -124,6 +126,9 @@ fn main() -> ExitCode {
             &data[4..8],
             b"ftyp" | b"free" | b"wide" | b"skip" | b"mdat" | b"moov"
         );
+    if let Err(error) = check_paths(&args[0], &args[1]) {
+        return fail(format!("{}: {error}", args[0]));
+    }
     let mut out_file: Option<fs::File> = None;
     let result: Result<(), String> = (|| {
         if is_container {
@@ -158,7 +163,11 @@ fn main() -> ExitCode {
             };
             let mut file = fs::File::open(&args[0])
                 .map_err(|e| format!("{}: {e}", args[0]))?;
-            for (idx, &(offset, size)) in track.sample_table().iter().enumerate() {
+            let table = track.sample_table();
+            if table.is_empty() {
+                return Err("the video track has no samples".to_string());
+            }
+            for (idx, &(offset, size)) in table.iter().enumerate() {
                 if idx >= limit {
                     break;
                 }
@@ -194,6 +203,11 @@ fn main() -> ExitCode {
     let _ = std::io::stdout().flush();
     match result {
         Ok(()) => ExitCode::SUCCESS,
-        Err(message) => fail(message),
+        Err(message) => {
+            if out_file.is_some() {
+                eprintln!("{}: has the frames before the error", args[1]);
+            }
+            fail(message)
+        }
     }
 }

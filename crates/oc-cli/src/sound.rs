@@ -1,0 +1,192 @@
+//! What `ocaudio` does with sound: finds the track of a file, decodes it packet
+//! by packet and writes a WAVE file, all without having either in memory.
+
+mod output;
+mod packets;
+mod track;
+
+use std::path::Path;
+
+use output::{Format, Writer};
+use packets::Packets;
+pub use track::{open, open_dts, open_with, probe_dts, Codec, DtsFile, Track};
+
+/// What became of a file.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Played {
+    /// Samples per channel that were written.
+    pub frames: u64,
+    /// Packets that were decoded and have sound.
+    pub good: u64,
+    /// Packets that could not be, and became silence of their length.
+    pub damaged: u64,
+    /// What was wrong with the first of them.
+    pub first_error: Option<String>,
+    /// Packets that the file says it has but that are not in it: it was cut off.
+    pub missing: u64,
+    /// Parts of the file could not be read, so nobody knows what was there.
+    pub left_out: bool,
+}
+
+impl Played {
+    /// Whether all of the file was there and played.
+    pub fn is_whole(&self) -> bool {
+        self.damaged == 0 && self.missing == 0 && !self.left_out
+    }
+}
+
+/// So many packets can be damaged before the file is given up, if there are not
+/// as many good ones. Silence takes no bytes of the file, so without this a list
+/// of packets that are none could become any length.
+const MAX_DAMAGED: u64 = 100;
+
+/// The part of the decoded samples that is to be heard, per channel.
+struct Span {
+    skip: u64,
+    left: u64,
+}
+
+impl Span {
+    /// Cuts the next `samples` of so many channels to what is in the span.
+    fn cut<'a, T>(&mut self, samples: &'a [T], channels: usize) -> &'a [T] {
+        let frames = (samples.len() / channels) as u64;
+        let from = self.skip.min(frames);
+        let to = frames.min(from.saturating_add(self.left));
+        self.skip -= from;
+        self.left -= to - from;
+        &samples[from as usize * channels..to as usize * channels]
+    }
+}
+
+/// Decodes all packets, and gives the samples in the span to `sink`, after so many
+/// frames of silence. A packet
+/// that `decode` fails for is silence of its length, which is `length` unless the
+/// container has one. `decode` returns how much of the packet it took, if that is
+/// where the next one starts.
+fn play<T: Copy + Default>(
+    packets: &mut Packets,
+    span: &mut Span,
+    channels: usize,
+    length: u32,
+    mut decode: impl FnMut(&[u8], &mut Vec<T>) -> Result<usize, String>,
+    mut sink: impl FnMut(u64, &[T]) -> Result<(), String>,
+) -> Result<Played, String> {
+    let mut played = Played::default();
+    let mut packet = Vec::new();
+    let mut samples = Vec::new();
+    let mut number = 0;
+    // Frames of silence before the first sound, which may never come.
+    let mut waiting = 0u64;
+    let mut decoded = false;
+    while span.left > 0 {
+        let Some(frames) = packets.next(&mut packet)? else {
+            break;
+        };
+        number += 1;
+        samples.clear();
+        let mut result = match packets.problem.take() {
+            Some(problem) => Err(problem),
+            None => decode(&packet, &mut samples),
+        };
+        while result.is_err() && packets.read_more(packet.len())? {
+            packets.next(&mut packet)?;
+            samples.clear();
+            result = decode(&packet, &mut samples);
+        }
+        match result {
+            Ok(used) => {
+                if !samples.is_empty() {
+                    played.good += 1;
+                    decoded = true;
+                }
+                if packets.depend_on_decoding() {
+                    packets.back(packet.len() - used)?;
+                }
+            }
+            Err(error) if played.good > 0 && packets.depend_on_decoding() => {
+                played.first_error = Some(format!("packet {}: {error}", number - 1));
+                played.left_out = true;
+                break;
+            }
+            Err(error) => {
+                let error = || format!("packet {}: {error}", number - 1);
+                played.first_error.get_or_insert_with(error);
+                played.damaged += 1;
+                if played.damaged > MAX_DAMAGED + played.good {
+                    break;
+                }
+                let frames = frames.unwrap_or(length).min(length);
+                samples.clear();
+                samples.resize(frames as usize * channels, T::default());
+            }
+        }
+        let heard = span.cut(trimmed(&samples, channels, packets.trim), channels);
+        let frames = (heard.len() / channels) as u64;
+        played.frames += frames;
+        if decoded {
+            sink(std::mem::take(&mut waiting), heard)?;
+        } else {
+            waiting = waiting.saturating_add(frames);
+        }
+    }
+    // What is known only now.
+    played.missing = packets.missing;
+    played.left_out |= packets.left_out;
+    if played.damaged > MAX_DAMAGED + played.good || (played.damaged > 0 && played.good == 0) {
+        // Not damage here and there, but something this decoder does not know.
+        let error = played.first_error.unwrap_or_default();
+        let damaged = played.damaged;
+        return Err(format!(
+            "{error} ({damaged} of {number} packets cannot be decoded)"
+        ));
+    }
+    if number > 0 && !decoded {
+        return Err(format!("there is no sound in any of the {number} packets"));
+    }
+    Ok(played)
+}
+
+/// Samples without `trim` per channel at the end, or if negative at the start.
+fn trimmed<T>(samples: &[T], channels: usize, trim: i64) -> &[T] {
+    let count = usize::try_from(trim.unsigned_abs()).unwrap_or(usize::MAX);
+    let count = count.saturating_mul(channels).min(samples.len());
+    match trim {
+        0.. => &samples[..samples.len() - count],
+        _ => &samples[count..],
+    }
+}
+
+impl Track {
+    /// Decodes into a WAVE file, or with `raw` into interleaved floats without a
+    /// header. Lossless sound keeps its bit depth, other sound becomes 16 bits.
+    /// Nothing is written before there is sound. If an error comes later, what was
+    /// there until then is a whole file, and the message says so.
+    pub fn write(&mut self, path: &Path, raw: bool) -> Result<Played, String> {
+        let format = Format {
+            channels: self.channels as u16,
+            sample_rate: self.sample_rate,
+            bits: self.codec.bits(),
+            mask: self.mask,
+        };
+        let mut writer = Writer::new(path, format, raw);
+        // Sound that is too long is an error before writing any of it. If the
+        // container has the length wrong, the writer notices on the way.
+        if self.length.is_some() {
+            writer.has_room_for(self.most_frames().saturating_mul(self.channels as u64))?;
+        }
+        let result = self.decode_into(&mut writer);
+        if result.is_ok() || writer.has_begun() {
+            let finished = writer.finish();
+            if result.is_ok() {
+                finished?;
+            }
+        }
+        result.map_err(|error| match writer.has_begun() {
+            true => format!("{error}; {} has the sound before that", path.display()),
+            false => error,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests;

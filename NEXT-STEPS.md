@@ -11,6 +11,9 @@ branches where the change is invasive, and merge when the suite is green.
    output is correct. **Never translate, port or transliterate FFmpeg/libaom/
    dav1d/libde265/x265 source into Rust** — implement from the normative
    specification in our own way. Every new feature is our own implementation.
+   Constants that a normative specification requires but does not print may be
+   measured from the output of other decoders; document how, and what shows
+   that they are right (`docs/dts.md`).
 2. **Bit-exactness is the gate.** An optimisation or feature lands only when
    `ocyuvdiff` reports zero differing samples against the reference. A 1-LSB
    error compounds through motion compensation and deblocking into visible
@@ -341,20 +344,44 @@ New CLI tools: `ocaudio` (AAC/WAV to WAV or raw f32), `ocheic` (HEIC to
 PNG/PPM/RGB) and `ocmp3decode` (MP3 to WAV or raw f32). `steps.md` records the
 plan to extract the shared ISOBMFF box parsing into an `oc-isobmff` crate.
 
+**DTS and DTS-HD. Done.** `crates/oc-dts` decodes the core, XCH, XXCH, X96,
+XBR and the lossless extension from ETSI TS 102 114, `ocaudio` and `ocprobe` read it
+from raw, WAVE, Matroska, MP4 and MPEG-TS files, and `tests/dts.ps1` compares the FATE
+samples with FFmpeg. On one thread of an M2 it takes 45 to 64 % of FFmpeg's time.
+Lossless output is exact on all public streams, up to 192 kHz. Open (`docs/dts.md`):
+DTS Express, whose tables are not published; the height channels and objects of
+DTS:X; 384 kHz; the player; speed on a real x86_64 CPU.
+
 **MPEG-TS demuxing. Done.** `crates/oc-ts` is a dependency-free ISO/IEC
-13818-1 demuxer: 188-byte transport packets, PAT/PMT (including PMT packets
+13818-1 demuxer: 188-byte transport packets, bare or in M2TS, PAT/PMT (including PMT packets
 that precede their PAT), PES reassembly, adaptation fields (discontinuity,
 random access, PCR/OPCR, splicing, private data, extension), 33-bit PTS/DTS
 and 27 MHz PCR unwrapping, multiple programs, registration descriptors and
-private-data classification for AVC/HEVC/VP9/AV1. The sample API mirrors
+private-data classification for AVC/HEVC/VP9/AV1/DTS. The sample API mirrors
 `oc-mkv`/`oc-mp4`, but samples own their payload bytes because a PES spans
 non-contiguous packets. Wired into `ocdecode`, `ocavcdecode`, `ocvp9decode`,
 `ocav1decode`, `ocaudio` and `ocprobe` by sync-byte sniffing, and into
 `oc-codecs` (`for_mpegts` / `for_mpegts_track`). `tests/ts.ps1` generates TS
 files with FFmpeg and checks HEVC/AVC/VP9/AV1 video bit-exactly and AAC/MP3
-audio aligned within 1e-4, plus `ocprobe` and named rejections for 192-byte
-M2TS, 204-byte Reed-Solomon framing, truncated packets and AC-3. Limit: 192/204-byte framing
+audio aligned within 1e-4, plus `ocprobe` and 192-byte M2TS packets and named
+rejections for 204-byte Reed-Solomon framing, truncated packets and AC-3. Limit: 204-byte framing
 and scrambled streams are rejected by name.
+
+**Apple Lossless and CAF. Done.** `crates/oc-alac` decodes 16, 20, 24 and 32 bits
+and one to eight channels to exact integers, from the description of the format in
+the Audio Formats Reference of Python Audio Tools and Apple's text about the magic
+cookie. What these leave open was found out by writing streams with odd headers and
+asking CoreAudio; `tests/crafted.rs` keeps the answers. Every stream of a matrix over
+encoders, containers, depths, rates, channels, lengths and content gives the original
+PCM. `crates/oc-caf` reads CAF files, with every channel layout. `oc-mp4` knows the `alac`
+entries of iTunes and QuickTime, edit lists, compressed movie headers (`cmov`) and
+fragmented files, and `oc-mkv` unpacks `ContentEncodings`. MP4, Matroska and CAF files that were cut off or damaged play as far as
+they are there; `ocaudio` puts silence where a packet is damaged, says so and ends with
+exit code 3. It reads these files packet by packet. `ocaudio` writes a WAVE file of the stream's depth and
+`ocprobe` lists the format; `tests/alac.ps1` is the oracle test. On one thread of an M2
+it takes 57 to 76 % of the time of CoreAudio and 37 to 43 % of FFmpeg's
+(`docs/details.md`). Open: speed on a real x86_64 CPU, the player, and `ocaudio` reading MP3,
+Ogg, AVI and MPEG-TS packet by packet.
 
 **AVI demuxing. Done.** `crates/oc-avi` is a dependency-free RIFF/AVI
 demuxer: `hdrl` (`avih`, `strl`/`strh`/`strf`, optional `strn`, OpenDML
@@ -426,6 +453,9 @@ not happened yet, so treat the app as unproven on-device.
 AV1 decodes correctly (`crates/oc-av1`, above, merged and wired into the
 registry) but is still slower than dav1d on one thread. Most of its time goes
 to reading coefficients at high bitrates and to motion compensation at low ones.
+VP8 (`crates/oc-vp8`) is faster than FFmpeg on an Apple M2 with one thread and
+with eight, and decodes all 61 public test vectors (`docs/details.md`). Still
+open: a comparison of its speed on an x86_64 processor.
 VP9 is done (`crates/oc-vp9`, merged and wired into the registry):
 full intra/inter decoding bit-exact vs FFmpeg/libvpx across the corpus
 (keyframes, GOPs, tiles, 4:2:2/4:4:4/4:4:0, 10/12-bit, lossless, odd

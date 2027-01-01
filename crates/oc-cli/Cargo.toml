@@ -29,6 +29,12 @@ oc-avi = { path = "../oc-avi" }
 oc-ts = { path = "../oc-ts" }
 oc-mp3 = { path = "../oc-mp3" }
 oc-aac = { path = "../oc-aac" }
+oc-alac = { path = "../oc-alac" }
+oc-caf = { path = "../oc-caf" }
 oc-wav = { path = "../oc-wav" }
 oc-heif = { path = "../oc-heif" }
+oc-dts = { path = "../oc-dts" }
 oc-vorbis = { path = "../oc-vorbis" }
+
+[dev-dependencies]
+oc-fuzz = { path = "../oc-fuzz" }

@@ -4,7 +4,8 @@
 
 use oc_media::{Codec, Frame, FrameInfo};
 
-/// Every stream committed with the four decoders that use threads.
+/// Every stream committed with four of the decoders that use threads. That of
+/// VP8 has tests/random_streams.rs in its own crate.
 fn streams() -> Vec<(&'static dyn Codec, String, Vec<u8>)> {
     let mut out = Vec::new();
     for id in ["av1", "avc", "hevc", "mjpeg"] {
