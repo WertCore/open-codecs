@@ -545,7 +545,8 @@ impl Decoder {
                 )?;
                 scan::decode_scan(grid, interval, segment, damage, &mut coder)?;
                 for component in &scan.components {
-                    planes[component.index].take(&samples[component.index].data, scan.approximation.1);
+                    let samples = std::mem::take(&mut samples[component.index].data);
+                    planes[component.index].take(samples, scan.approximation.1);
                 }
             }
         }

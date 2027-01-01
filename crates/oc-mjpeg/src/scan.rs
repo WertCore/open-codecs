@@ -168,12 +168,14 @@ impl Plane {
     }
 
     /// The samples of a lossless scan, `shift` bits further up.
-    pub(crate) fn take(&mut self, samples: &[u16], shift: u8) {
-        for (to, &from) in self.data.iter_mut().zip(samples) {
-            *to = (from << shift) as u8;
-        }
-        for (to, &from) in self.wide.iter_mut().zip(samples) {
-            *to = from << shift;
+    pub(crate) fn take(&mut self, mut samples: Vec<u16>, shift: u8) {
+        if self.bits > 8 {
+            samples.iter_mut().for_each(|sample| *sample <<= shift);
+            self.wide = samples;
+        } else {
+            for (to, &from) in self.data.iter_mut().zip(&samples) {
+                *to = (from << shift) as u8;
+            }
         }
     }
 }

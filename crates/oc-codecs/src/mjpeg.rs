@@ -254,7 +254,13 @@ fn frame_of(picture: oc_mjpeg::Picture) -> Result<Frame, String> {
         }
         (Colour::Rgb | Colour::Cmyk | Colour::Ycck, _) => {
             let (width, height) = full_size(&picture);
-            let mut frame = frame(Chroma::Yuv444, to_luma_and_chroma(&picture, width, height).map(Some));
+            let planes = match picture.precision {
+                0..=8 => to_luma_and_chroma(&picture, width, height, |sample| sample as u8)
+                    .map(|samples| Some(Plane::new(samples, width, height))),
+                _ => to_luma_and_chroma(&picture, width, height, |sample| sample)
+                    .map(|samples| Some(Plane::new(samples, width, height))),
+            };
+            let mut frame = frame(Chroma::Yuv444, planes);
             (frame.info.width, frame.info.height) = (width, height);
             Ok(frame)
         }
@@ -293,28 +299,32 @@ fn sample(plane: &oc_mjpeg::Plane, x: usize, y: usize) -> u16 {
 
 /// The component with as many samples as the largest one.
 fn spread(plane: &oc_mjpeg::Plane, width: usize, height: usize) -> Plane {
-    let mut samples = Vec::with_capacity(width * height);
-    for y in 0..height {
-        let y = nearest(y, plane.height(), height);
-        samples.extend((0..width).map(|x| sample(plane, nearest(x, plane.width(), width), y)));
+    fn samples<T>(plane: &oc_mjpeg::Plane, width: usize, height: usize, store: fn(u16) -> T) -> Vec<T> {
+        let mut samples = Vec::with_capacity(width * height);
+        for y in 0..height {
+            let y = nearest(y, plane.height(), height);
+            samples.extend((0..width).map(|x| store(sample(plane, nearest(x, plane.width(), width), y))));
+        }
+        samples
     }
-    own_plane(samples, width, height, plane.bits())
-}
-
-fn own_plane(samples: Vec<u16>, width: usize, height: usize, bits: u8) -> Plane {
-    match bits {
-        0..=8 => Plane::new(samples.iter().map(|&sample| sample as u8).collect::<Vec<u8>>(), width, height),
-        _ => Plane::new(samples, width, height),
+    match plane.bits() {
+        0..=8 => Plane::new(samples(plane, width, height, |sample| sample as u8), width, height),
+        _ => Plane::new(samples(plane, width, height, |sample| sample), width, height),
     }
 }
 
 /// RGB, CMYK and YCCK as luma and chroma with the full range (ITU-T T.871). Ink
 /// takes light away in proportion, as there is no profile to ask.
-fn to_luma_and_chroma(picture: &oc_mjpeg::Picture, width: usize, height: usize) -> [Plane; 3] {
+fn to_luma_and_chroma<T>(
+    picture: &oc_mjpeg::Picture,
+    width: usize,
+    height: usize,
+    store: fn(u16) -> T,
+) -> [Vec<T>; 3] {
     let largest = f64::from((1u32 << picture.precision) - 1);
     let middle = f64::from(1u32 << (picture.precision - 1));
-    let to_sample = |value: f64| (value + 0.5).clamp(0.0, largest) as u16;
-    let mut planes = [0; 3].map(|_| Vec::with_capacity(width * height));
+    let to_sample = |value: f64| store((value + 0.5).clamp(0.0, largest) as u16);
+    let mut planes: [Vec<T>; 3] = [0; 3].map(|_| Vec::with_capacity(width * height));
     for y in 0..height {
         for x in 0..width {
             let mut parts = [0.0; 4];
@@ -340,7 +350,7 @@ fn to_luma_and_chroma(picture: &oc_mjpeg::Picture, width: usize, height: usize) 
             planes[2].push(to_sample((r - luma) / 1.402 + middle));
         }
     }
-    planes.map(|samples| own_plane(samples, width, height, picture.precision))
+    planes
 }
 
 /// The plane over the component's block-aligned store: the picture part of
