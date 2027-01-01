@@ -26,7 +26,7 @@ pub struct Mpeg {
     is_trimmed: bool,
 }
 
-/// What a WAVE file cannot change, and what is never changed without cutting.
+/// What all frames of a stream have in common.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Kind {
     version: Version,

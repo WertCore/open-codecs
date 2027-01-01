@@ -1019,6 +1019,39 @@ fn flac_that_changes_its_format_becomes_more_files() {
     assert_eq!(written[1].len(), 44 + 24);
 }
 
+/// The metadata of the second one belongs to it alone, also if it has the same number.
+#[test]
+fn a_flac_stream_without_frames_before_another_one() {
+    let [_, other] = flac_alone("flac_alone4");
+    let mapping = |file: &[u8]| [b"\x7fFLAC\x01\0\0\x01", &file[..42]].concat();
+    let mask = b"WAVEFORMATEXTENSIBLE_CHANNEL_MASK=0x30";
+    let size = mask.len() as u8;
+    let comment = [
+        &[0x84, 0, 0, 12 + size, 0, 0, 0, 0, 1, 0, 0, 0, size, 0, 0, 0][..],
+        mask,
+    ]
+    .concat();
+    let (head, frames) = flac_parts(OTHER);
+    let mut file = ogg_page(5, 0, 0, false, &mapping(SOUND));
+    file.extend(ogg_page(5, 1, 0, true, b"\x84\0\0\x08\0\0\0\0\0\0\0\0"));
+    file.extend(ogg_page(5, 0, 0, false, &mapping(head)));
+    file.extend(ogg_page(5, 1, 0, false, &comment));
+    for (n, frame) in frames.iter().enumerate() {
+        let (number, last) = (n as u32 + 2, n + 1 == frames.len());
+        file.extend(ogg_page(5, number, n as i64 + 1, last, frame));
+    }
+
+    let track = open_bytes(&file).unwrap().unwrap();
+    assert_eq!((track.sample_rate, track.mask), (44100, 3));
+    let (played, written) = convert_parts("flac_empty", &file);
+    let played = played.unwrap();
+    assert!(played.is_whole(), "{played:?}");
+    assert_eq!((played.good, written.len()), (frames.len() as u64, 1));
+    // The same but for the speakers.
+    let differ = (0..other.len()).filter(|&at| written[0][at] != other[at]);
+    assert_eq!((written[0].len(), differ.count()), (other.len(), 1));
+}
+
 #[test]
 fn a_part_of_flac_from_any_sample_on() {
     let all = samples(&flac_alone("flac_alone3")[0]);

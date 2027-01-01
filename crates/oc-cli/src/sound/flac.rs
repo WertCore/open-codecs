@@ -304,9 +304,16 @@ pub fn ogg(mut source: Box<dyn Source>, serial: u32, first: &[u8]) -> Result<Tra
     let mut blocks = first_blocks(first);
     let mut reader = oc_ogg::Reader::new(&mut source);
     let mut packet = Vec::new();
-    let mut header = None;
+    let (mut header, mut begun) = (None, false);
     while let Some(found) = reader.next_packet(&mut packet).map_err(failed)? {
-        if found.serial == serial && !found.first {
+        if found.serial == serial {
+            if found.first {
+                // Another one with the same number is another stream.
+                if std::mem::replace(&mut begun, true) {
+                    break;
+                }
+                continue;
+            }
             if is_frame(&packet) {
                 let info = Config::parse(&blocks).ok().map(|config| config.info);
                 header = FrameHeader::parse(&packet, info.as_ref()).ok();
