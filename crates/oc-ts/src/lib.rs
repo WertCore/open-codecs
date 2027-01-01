@@ -18,6 +18,10 @@
 
 use std::fmt;
 
+mod stream;
+
+pub use stream::{find_tracks, ElementaryStream};
+
 /// Size of a transport packet in the 188-byte format.
 pub const PACKET_SIZE: usize = 188;
 /// The MPEG-TS sync byte found at the start of every transport packet.
@@ -787,6 +791,20 @@ fn section_crc_ok(section: &[u8]) -> bool {
     crc32_mpeg2(body) == stored
 }
 
+/// What DVB says private data is, with the descriptors for AC-3, enhanced AC-3 and DTS
+/// (ETSI EN 300 468, Table 12).
+fn codec_of_descriptors(mut descriptors: &[u8]) -> Option<Codec> {
+    while let [tag, length, rest @ ..] = descriptors {
+        match tag {
+            0x6a => return Some(Codec::Ac3),
+            0x7a => return Some(Codec::Eac3),
+            0x7b => return Some(Codec::Dts),
+            _ => descriptors = rest.get(usize::from(*length)..).unwrap_or_default(),
+        }
+    }
+    None
+}
+
 fn parse_registration(descriptors: &[u8]) -> Option<[u8; 4]> {
     let mut i = 0usize;
     while i + 2 <= descriptors.len() {
@@ -883,7 +901,9 @@ fn parse_pmt_section(section: &[u8], pmt_pid: u16, movie: &mut Movie) -> Result<
     if program.pmt_pid != pmt_pid {
         return Ok(());
     }
-    let cues = parse_registration(&program_descriptors).as_ref() == Some(b"CUEI");
+    let registered = parse_registration(&program_descriptors);
+    let cues = registered.as_ref() == Some(b"CUEI");
+    let is_blu_ray = registered.as_ref() == Some(b"HDMV");
     program.pcr_pid = pcr_pid;
     program.descriptors = program_descriptors;
 
@@ -903,6 +923,9 @@ fn parse_pmt_section(section: &[u8], pmt_pid: u16, movie: &mut Movie) -> Result<
         let codec = match Codec::from_stream_type(stream_type, registration) {
             // SCTE-35 registers the whole program.
             Codec::Dts if registration.is_none() && cues => Codec::Unknown(stream_type),
+            Codec::PrivateData => codec_of_descriptors(&descriptors).unwrap_or(Codec::PrivateData),
+            // Blu-ray discs: E-AC-3, and that of the second sound.
+            Codec::Unknown(0x84 | 0xa1) if is_blu_ray => Codec::Eac3,
             codec => codec,
         };
         if let Some(track) = movie.tracks.iter_mut().find(|t| t.pid == pid) {
@@ -1553,6 +1576,10 @@ fn classify_private(data: &[u8]) -> Option<Codec> {
     if data.starts_with(&[0x7F, 0xFE, 0x80, 0x01]) || data.starts_with(&[0x64, 0x58, 0x20, 0x25]) {
         return Some(Codec::Dts);
     }
+    // The sync word of AC-3, and the version that tells E-AC-3 from it.
+    if let Some(&[0x0B, 0x77, _, _, _, version]) = data.get(..6) {
+        return Some(if version >> 3 > 10 { Codec::Eac3 } else { Codec::Ac3 });
+    }
     // AV1 low-overhead OBU stream: temporal delimiter (0x12 0x00) or
     // sequence header OBU (type 1, forbidden bit clear).
     if data.len() >= 2 && data[0] == 0x12 && data[1] == 0x00 {
@@ -1619,7 +1646,7 @@ mod tests {
         section
     }
 
-    fn pat_section(programs: &[(u16, u16)]) -> Vec<u8> {
+    pub(super) fn pat_section(programs: &[(u16, u16)]) -> Vec<u8> {
         let mut sec = vec![0x00, 0xB0, 0x00, 0x00, 0x01, 0xC1, 0x00, 0x00];
         for &(number, pid) in programs {
             sec.extend_from_slice(&number.to_be_bytes());
@@ -1629,7 +1656,7 @@ mod tests {
         crc_section(sec)
     }
 
-    fn pmt_section(program: u16, pcr_pid: u16, streams: &[(u8, u16, Vec<u8>)]) -> Vec<u8> {
+    pub(super) fn pmt_section(program: u16, pcr_pid: u16, streams: &[(u8, u16, Vec<u8>)]) -> Vec<u8> {
         let mut sec = vec![
             0x02,
             0xB0,
@@ -1655,7 +1682,7 @@ mod tests {
         crc_section(sec)
     }
 
-    fn packet(pid: u16, pusi: bool, cc: u8, payload: &[u8]) -> [u8; PACKET_SIZE] {
+    pub(super) fn packet(pid: u16, pusi: bool, cc: u8, payload: &[u8]) -> [u8; PACKET_SIZE] {
         let mut pkt = [0xFFu8; PACKET_SIZE];
         pkt[0] = SYNC_BYTE;
         pkt[1] = (if pusi { 0x40 } else { 0 }) | ((pid >> 8) as u8 & 0x1F);
@@ -1680,7 +1707,7 @@ mod tests {
         pkt
     }
 
-    fn psi_packet(pid: u16, cc: u8, section: &[u8]) -> [u8; PACKET_SIZE] {
+    pub(super) fn psi_packet(pid: u16, cc: u8, section: &[u8]) -> [u8; PACKET_SIZE] {
         let mut payload = vec![0u8];
         payload.extend_from_slice(section);
         packet(pid, true, cc, &payload)
@@ -1718,7 +1745,7 @@ mod tests {
         ]
     }
 
-    fn pes_packet(stream_id: u8, payload: &[u8], pts: Option<u64>) -> Vec<u8> {
+    pub(super) fn pes_packet(stream_id: u8, payload: &[u8], pts: Option<u64>) -> Vec<u8> {
         let mut header = Vec::new();
         let mut flags = 0u8;
         if pts.is_some() {

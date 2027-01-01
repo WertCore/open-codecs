@@ -1,0 +1,501 @@
+//! One elementary stream of a transport stream, read piece by piece: the payloads of
+//! its PES packets one after the other, as if they were a file.
+//!
+//! In contrast to [`Movie`], which wants a whole and sound file, this takes what is
+//! there and remembers that something is missing.
+
+use std::io::{self, Read, Seek, SeekFrom};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use super::*;
+
+/// How many bytes of a file are looked at to find its tracks.
+const TABLES: usize = 16 << 20;
+
+/// Transport packets that are read at once.
+const AT_ONCE: usize = 256;
+
+/// Where the transport packets are in a file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Framing {
+    first: u64,
+    stride: usize,
+    prefix: usize,
+}
+
+impl Framing {
+    fn of(data: &[u8]) -> Result<Framing> {
+        let found = sniff(data).ok_or(Error::NotTs)?;
+        let (stride, prefix) = match found.format {
+            PacketFormat::Ts188 => (PACKET_SIZE, 0),
+            PacketFormat::M2ts192 => (PACKET_SIZE + 4, 4),
+            // The parity after each packet is not used.
+            PacketFormat::Ts204 => (PACKET_SIZE + 16, 0),
+        };
+        Ok(Framing {
+            first: found.offset as u64,
+            stride,
+            prefix,
+        })
+    }
+
+    /// The whole packets in `data`, which is the start of the file.
+    fn packets<'a>(&self, data: &'a [u8]) -> impl Iterator<Item = &'a [u8]> {
+        let (stride, prefix) = (self.stride, self.prefix);
+        let body = data.get(self.first as usize..).unwrap_or_default();
+        let whole = body.chunks_exact(stride);
+        whole.map(move |packet| &packet[prefix..prefix + PACKET_SIZE])
+    }
+}
+
+/// The private streams of a recording that has lost its tables: their PES packets say
+/// what they are.
+fn without_tables(data: &[u8], framing: &Framing) -> Vec<Track> {
+    let mut pids: Vec<u16> = Vec::new();
+    for packet in framing.packets(data) {
+        let Ok(view) = parse_packet(packet, 0) else {
+            continue;
+        };
+        let is_private = view.pusi && view.payload.starts_with(&[0, 0, 1, 0xBD]);
+        if is_private && !pids.contains(&view.pid) {
+            pids.push(view.pid);
+        }
+    }
+    let track = |pid| Track {
+        pid,
+        program_number: 0,
+        stream_type: 0x06,
+        registration: None,
+        kind: Codec::PrivateData.kind(),
+        codec: Codec::PrivateData,
+        descriptors: Vec::new(),
+    };
+    pids.into_iter().map(track).collect()
+}
+
+/// Finds AC-3 and E-AC-3 whose frames do not start with a PES packet: three sync words
+/// at equal distances, give or take a word as at 44.1 kHz, with the same rate behind.
+fn classify_unaligned(data: &[u8]) -> Option<Codec> {
+    const LONGEST: usize = 4096;
+    let is_sync = |at: usize| data.get(at..at + 2) == Some(&[0x0B, 0x77]);
+    let syncs: Vec<usize> = (0..data.len()).filter(|&at| is_sync(at)).collect();
+    for (n, &first) in syncs.iter().enumerate() {
+        let Some(version) = data.get(first + 5) else {
+            break;
+        };
+        if version >> 3 > 16 {
+            continue;
+        }
+        for &second in syncs[n + 1..].iter().take_while(|&&at| at <= first + LONGEST) {
+            let length = second - first;
+            let is_next = |third| is_sync(third) && data.get(third + 5) == Some(version);
+            let third = second + length;
+            if length >= 64 && is_next(second) && [third - 2, third, third + 2].map(is_next).contains(&true) {
+                return Some(if version >> 3 > 10 { Codec::Eac3 } else { Codec::Ac3 });
+            }
+        }
+    }
+    None
+}
+
+/// The tracks that the tables at the start of a file announce. What private data is
+/// shows in its first payload.
+fn tracks(data: &[u8], framing: &Framing) -> Vec<Track> {
+    let mut movie = Movie {
+        programs: Vec::new(),
+        tracks: Vec::new(),
+        samples: Vec::new(),
+        pcrs: Vec::new(),
+    };
+    // Twice, as the first PMT can come before the PAT.
+    for _ in 0..2 {
+        let mut assemblers: Vec<(u16, SectionAssembler)> = Vec::new();
+        for packet in framing.packets(data) {
+            let Ok(view) = parse_packet(packet, 0) else {
+                continue;
+            };
+            let is_table = view.pid == 0 || movie.programs.iter().any(|p| p.pmt_pid == view.pid);
+            if !is_table {
+                continue;
+            }
+            let at = assemblers.iter().position(|(pid, _)| *pid == view.pid);
+            let at = at.unwrap_or_else(|| {
+                assemblers.push((view.pid, SectionAssembler::new()));
+                assemblers.len() - 1
+            });
+            let sections = assemblers[at].1.feed(view.payload, view.pusi);
+            for section in sections.unwrap_or_default() {
+                // A damaged table comes again.
+                let _ = match view.pid {
+                    0 => parse_pat_section(&section, &mut movie),
+                    pid => parse_pmt_section(&section, pid, &mut movie),
+                };
+            }
+        }
+    }
+    if movie.tracks.is_empty() {
+        movie.tracks = without_tables(data, framing);
+    }
+    for track in &mut movie.tracks {
+        if track.codec != Codec::PrivateData {
+            continue;
+        }
+        // First, as the other way takes any byte for VP9 that starts with 10.
+        let mut start = Vec::new();
+        if let Ok(stream) = ElementaryStream::new(io::Cursor::new(data), track.pid) {
+            let _ = stream.take(64 << 10).read_to_end(&mut start);
+        }
+        let found = classify_unaligned(&start).or_else(|| {
+            let views = framing.packets(data).filter_map(|p| parse_packet(p, 0).ok());
+            let mut starts = views.filter(|view| view.pid == track.pid && view.pusi);
+            starts.find_map(|view| {
+                let header = 9 + usize::from(*view.payload.get(8)?);
+                classify_private(view.payload.get(header..)?)
+            })
+        });
+        if let Some(codec) = found {
+            (track.codec, track.kind) = (codec, codec.kind());
+        }
+    }
+    movie.tracks
+}
+
+/// The tracks of a transport stream, or none if there are no tables in its first
+/// 16 MB. Nothing else of the file is read.
+pub fn find_tracks(source: &mut (impl Read + Seek)) -> io::Result<Vec<Track>> {
+    let (mut data, mut wanted) = (Vec::new(), 1 << 20);
+    source.rewind()?;
+    loop {
+        let missing = (wanted - data.len()) as u64;
+        let read = source.take(missing).read_to_end(&mut data)?;
+        let Ok(framing) = Framing::of(&data) else {
+            return Ok(Vec::new());
+        };
+        let tracks = tracks(&data, &framing);
+        let is_open = |track: &Track| track.codec == Codec::PrivateData;
+        let is_all = (read as u64) < missing || wanted >= TABLES;
+        if is_all || !(tracks.is_empty() || tracks.iter().any(is_open)) {
+            return Ok(tracks);
+        }
+        wanted *= 4;
+    }
+}
+
+/// What comes next in the PES packet that is being read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pes {
+    /// Nothing until one starts.
+    Outside,
+    /// Its header, as far as it was read.
+    Header,
+    /// So many bytes, or all until the next one starts.
+    Payload(Option<usize>),
+}
+
+/// Reads the elementary stream with one PID. It can only seek to its start and
+/// forward.
+pub struct ElementaryStream<R> {
+    source: R,
+    framing: Framing,
+    pid: u16,
+    /// Transport packets, of which those before `used` are done with.
+    chunk: Vec<u8>,
+    used: usize,
+    /// What the last packets had, from `taken` on.
+    payload: Vec<u8>,
+    taken: usize,
+    position: u64,
+    state: Pes,
+    header: Vec<u8>,
+    counter: Option<u8>,
+    damage: Arc<AtomicBool>,
+}
+
+impl<R: Read + Seek> ElementaryStream<R> {
+    pub fn new(mut source: R, pid: u16) -> Result<ElementaryStream<R>> {
+        let failed = |error: io::Error| Error::Io(error.to_string());
+        source.rewind().map_err(failed)?;
+        let mut head = Vec::new();
+        let start = (&mut source).take(16 << 10);
+        { start }.read_to_end(&mut head).map_err(failed)?;
+        let framing = Framing::of(&head)?;
+        source
+            .seek(SeekFrom::Start(framing.first))
+            .map_err(failed)?;
+        Ok(ElementaryStream {
+            source,
+            framing,
+            pid,
+            chunk: Vec::new(),
+            used: 0,
+            payload: Vec::new(),
+            taken: 0,
+            position: 0,
+            state: Pes::Outside,
+            header: Vec::new(),
+            counter: None,
+            damage: Arc::default(),
+        })
+    }
+
+    /// Becomes true when a part of the stream is found to be damaged or missing.
+    pub fn damage(&self) -> Arc<AtomicBool> {
+        self.damage.clone()
+    }
+
+    fn report(&self) {
+        self.damage.store(true, Ordering::Relaxed);
+    }
+
+    /// Reads transport packets until one has something, or the file ends.
+    fn fill(&mut self) -> io::Result<()> {
+        self.payload.clear();
+        self.taken = 0;
+        let stride = self.framing.stride;
+        while self.payload.is_empty() {
+            if self.chunk.len() - self.used < stride {
+                self.chunk.drain(..self.used);
+                self.used = 0;
+                let size = (AT_ONCE * stride - self.chunk.len()) as u64;
+                let source = (&mut self.source).take(size);
+                if { source }.read_to_end(&mut self.chunk)? == 0 {
+                    // What is left is a part of a packet.
+                    if !self.chunk.is_empty() {
+                        self.report();
+                    }
+                    self.chunk.clear();
+                    return Ok(());
+                }
+                continue;
+            }
+            let at = self.used + self.framing.prefix;
+            let Some(&[sync, second, ..]) = self.chunk.get(at..at + PACKET_SIZE) else {
+                break;
+            };
+            if sync != SYNC_BYTE {
+                // On to where packets follow each other again.
+                self.report();
+                self.used += 1;
+                let rest = &self.chunk[self.used..];
+                let prefix = self.framing.prefix;
+                let is_start = |at: usize| {
+                    let sync = |at: usize| rest.get(at).map_or(true, |&byte| byte == SYNC_BYTE);
+                    (0..3).all(|n| sync(at + prefix + n * stride))
+                };
+                let next = (0..rest.len()).find(|&at| is_start(at));
+                self.used += next.unwrap_or(rest.len());
+                continue;
+            }
+            let mut packet = [0; PACKET_SIZE];
+            packet.copy_from_slice(&self.chunk[at..at + PACKET_SIZE]);
+            self.used += stride;
+            let pid = u16::from(second & 0x1f) << 8 | u16::from(packet[2]);
+            if pid == self.pid {
+                self.take_packet(&packet);
+            }
+        }
+        Ok(())
+    }
+
+    fn take_packet(&mut self, packet: &[u8; PACKET_SIZE]) {
+        let view = match parse_packet(packet, 0) {
+            Ok(view) => view,
+            Err(_) => return self.report(),
+        };
+        // Only packets with a payload count.
+        if packet[3] >> 4 & 1 == 0 {
+            return;
+        }
+        let is_next = |last: u8| view.cc == last.wrapping_add(1) & 15;
+        match self.counter {
+            Some(last) if last == view.cc && !view.discontinuity => return,
+            Some(last) if !is_next(last) && !view.discontinuity => {
+                self.report();
+                // The rest of a header that lost a part is no header.
+                if self.state == Pes::Header {
+                    self.state = Pes::Outside;
+                }
+            }
+            _ => {}
+        }
+        self.counter = Some(view.cc);
+        if view.pusi {
+            if matches!(self.state, Pes::Payload(Some(1..))) {
+                self.report();
+            }
+            self.state = Pes::Header;
+            self.header.clear();
+        }
+        let mut data = view.payload;
+        if self.state == Pes::Header {
+            let before = self.header.len();
+            self.header.extend_from_slice(data);
+            let Some(&[0, 0, 1, id, high, low, _, _, more]) = self.header.get(..9) else {
+                if self.header.len() >= 9 {
+                    self.report();
+                    self.state = Pes::Outside;
+                }
+                return;
+            };
+            if !pes_stream_id_has_optional_header(id) {
+                self.state = Pes::Outside;
+                return;
+            }
+            let length = 9 + usize::from(more);
+            if self.header.len() < length {
+                return;
+            }
+            data = &data[length - before..];
+            let size = usize::from(u16::from_be_bytes([high, low]));
+            self.state = Pes::Payload((size > 0).then(|| (size + 6).saturating_sub(length)));
+        }
+        if let Pes::Payload(left) = &mut self.state {
+            if let Some(left) = left {
+                data = &data[..data.len().min(*left)];
+                *left -= data.len();
+            }
+            self.payload.extend_from_slice(data);
+        }
+    }
+}
+
+impl<R: Read + Seek> Read for ElementaryStream<R> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if self.taken == self.payload.len() && !out.is_empty() {
+            self.fill()?;
+        }
+        let rest = &self.payload[self.taken..];
+        let count = rest.len().min(out.len());
+        out[..count].copy_from_slice(&rest[..count]);
+        self.taken += count;
+        self.position += count as u64;
+        Ok(count)
+    }
+}
+
+impl<R: Read + Seek> Seek for ElementaryStream<R> {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        let target = match to {
+            SeekFrom::Start(target) => Some(target),
+            SeekFrom::Current(offset) => self.position.checked_add_signed(offset),
+            SeekFrom::End(_) => None,
+        };
+        let no = || io::Error::new(io::ErrorKind::Unsupported, "the length is not known");
+        let target = target.ok_or_else(no)?;
+        if target < self.position {
+            self.source.seek(SeekFrom::Start(self.framing.first))?;
+            self.chunk.clear();
+            self.payload.clear();
+            self.header.clear();
+            (self.used, self.taken, self.position) = (0, 0, 0);
+            (self.state, self.counter) = (Pes::Outside, None);
+        }
+        let ahead = target - self.position;
+        io::copy(&mut self.take(ahead), &mut io::sink())?;
+        Ok(self.position)
+    }
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use super::tests::{packet, pat_section, pes_packet, pmt_section, psi_packet};
+    use super::*;
+    use std::io::Cursor;
+
+    const PID: u16 = 0x100;
+
+    /// Two PES packets, of 400 bytes and of 300 without a length, as many bytes of
+    /// another stream between them, and the tables in front.
+    fn file() -> (Vec<u8>, Vec<u8>) {
+        let stream: Vec<u8> = (0..700u32).map(|n| (n * 7 + n / 256) as u8).collect();
+        let mut file = Vec::new();
+        file.extend(psi_packet(0, 0, &pat_section(&[(1, 0x1000)])));
+        let descriptor = vec![0x6a, 1, 0];
+        let pmt = pmt_section(1, PID, &[(0x06, PID, descriptor)]);
+        file.extend(psi_packet(0x1000, 0, &pmt));
+        let first = pes_packet(0xbd, &stream[..400], Some(90_000));
+        let mut second = pes_packet(0xbd, &stream[400..], None);
+        second[4..6].fill(0);
+        let mut counter = 0;
+        for pes in [first, second] {
+            for (n, chunk) in pes.chunks(184).enumerate() {
+                file.extend(packet(PID, n == 0, counter, chunk));
+                file.extend(packet(PID + 1, n == 0, counter, &[9; 184]));
+                counter += 1;
+            }
+        }
+        (file, stream)
+    }
+
+    fn read(file: &[u8]) -> (Vec<u8>, bool) {
+        let mut stream = ElementaryStream::new(Cursor::new(file), PID).unwrap();
+        let mut out = Vec::new();
+        stream.read_to_end(&mut out).unwrap();
+        (out, stream.damage().load(Ordering::Relaxed))
+    }
+
+    #[test]
+    fn reads_the_payloads_in_every_framing() {
+        let (file, want) = file();
+        let tracks = find_tracks(&mut Cursor::new(&file)).unwrap();
+        assert_eq!((tracks.len(), tracks[0].codec), (1, Codec::Ac3));
+        assert_eq!(read(&file), (want.clone(), false));
+        let blu_ray: Vec<u8> = file.chunks(188).flat_map(|p| [&[1; 4], p].concat()).collect();
+        assert_eq!(read(&blu_ray), (want.clone(), false));
+        let parity: Vec<u8> = file.chunks(188).flat_map(|p| [p, &[2; 16]].concat()).collect();
+        assert_eq!(read(&parity), (want, false));
+    }
+
+    #[test]
+    fn finds_ac3_without_tables_and_at_any_place() {
+        // Frames of 100 bytes, the first of which was cut off.
+        let frame = [&[0x0b, 0x77, 1, 2, 3, 0x40][..], &[5; 94]].concat();
+        for (version, codec) in [(8, Codec::Ac3), (16, Codec::Eac3)] {
+            let mut stream = frame.repeat(4);
+            stream.chunks_mut(100).for_each(|frame| frame[5] = version << 3);
+            let pes = pes_packet(0xbd, &stream[30..], None);
+            let mut file = Vec::new();
+            for (n, chunk) in pes.chunks(184).enumerate() {
+                file.extend(packet(PID, n == 0, n as u8, chunk));
+                file.extend(packet(PID + 1, n == 0, n as u8, &[9; 184]));
+            }
+            let tracks = find_tracks(&mut Cursor::new(&file)).unwrap();
+            assert_eq!((tracks.len(), tracks[0].pid, tracks[0].codec), (1, PID, codec));
+            assert!(tracks[0].is_audio());
+        }
+        assert_eq!(classify_unaligned(&[0x0b, 0x77, 0, 0, 0, 0x90].repeat(3000)), None);
+        assert_eq!(classify_unaligned(&frame[..]), None);
+    }
+
+    #[test]
+    fn seeks_back_and_forward() {
+        let (file, want) = file();
+        let mut stream = ElementaryStream::new(Cursor::new(&file), PID).unwrap();
+        let mut some = [0; 5];
+        for at in [0, 500, 3, 695] {
+            stream.seek(SeekFrom::Start(at as u64)).unwrap();
+            stream.read_exact(&mut some).unwrap();
+            assert_eq!(some, want[at..at + 5]);
+        }
+        assert!(stream.seek(SeekFrom::End(0)).is_err());
+    }
+
+    #[test]
+    fn goes_on_after_damage() {
+        let (file, want) = file();
+        // The second packet of the stream is lost, or has no sync byte, or the file
+        // ends in a packet.
+        let at = 4 * 188;
+        let without = [&file[..at], &file[at + 188..]].concat();
+        let (rest, is_damaged) = read(&without);
+        assert!(is_damaged && rest[..170] == want[..170] && rest.ends_with(&want[400..]));
+        let mut no_sync = file.clone();
+        no_sync[at] = 0;
+        assert_eq!(read(&no_sync), (rest, true));
+        let inserted = [&file[..at], &[0; 77], &file[at..]].concat();
+        assert_eq!(read(&inserted), (want.clone(), true));
+        let (cut, is_damaged) = read(&file[..file.len() - 200]);
+        assert!(is_damaged && want.starts_with(&cut));
+    }
+}
