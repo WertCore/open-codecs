@@ -1,12 +1,20 @@
-use std::io::{Read, SeekFrom};
+use std::collections::VecDeque;
+use std::io::{Cursor, Read, SeekFrom};
+use std::sync::Arc;
 
 use oc_dts::stream;
 
+use super::flac::{self, Flac};
 use super::joined::Joined;
+use super::mpeg::{self, Mpeg};
+use super::opus::{self, Opus};
 use super::output::Writer;
 use super::packets::{Form, Packets, Place, Source};
-use super::program::{find_sound, is_program_stream};
-use super::{play, Played, Span};
+use super::pages;
+use super::program::{find_sound, is_program_stream, Sound};
+use super::surround;
+use super::vorbis::{self, Vorbis};
+use super::{play, Played, Span, TOO_LARGE};
 use crate::ac3::{self, is_matroska_ac3, Ac3};
 use crate::dts::{is_matroska_dts, Describer, Dts, Info};
 
@@ -14,11 +22,10 @@ use crate::dts::{is_matroska_dts, Describer, Dts, Info};
 pub enum Codec {
     Alac(oc_alac::Config),
     Aac(oc_aac::Config),
-    /// Each packet has up to half of the largest block.
-    Vorbis {
-        decoder: Box<oc_vorbis::Decoder>,
-        longest: u32,
-    },
+    Vorbis(Box<Vorbis>),
+    Opus(Box<Opus>),
+    Flac(Box<Flac>),
+    Mpeg(Mpeg),
     /// Integers of a CAF file, and for each channel of a WAVE file which one of
     /// these it is.
     Integers {
@@ -45,9 +52,15 @@ impl Codec {
     pub fn bits(&self) -> Option<u32> {
         match self {
             Codec::Alac(config) => Some(config.bit_depth),
+            Codec::Flac(flac) => Some(flac.bits()),
             Codec::Integers { bits, .. } => Some(*bits),
             Codec::Dts(dts) => dts.bits(),
-            Codec::Aac(_) | Codec::Vorbis { .. } | Codec::Samples(..) | Codec::Ac3(_) => None,
+            Codec::Aac(_)
+            | Codec::Vorbis(_)
+            | Codec::Opus(_)
+            | Codec::Mpeg(_)
+            | Codec::Ac3(_)
+            | Codec::Samples(..) => None,
         }
     }
 
@@ -55,7 +68,10 @@ impl Codec {
         match self {
             Codec::Alac(config) => format!("ALAC of {} bits", config.bit_depth),
             Codec::Aac(_) => "AAC".to_string(),
-            Codec::Vorbis { .. } => "Vorbis".to_string(),
+            Codec::Vorbis(_) => "Vorbis".to_string(),
+            Codec::Opus(_) => "Opus".to_string(),
+            Codec::Flac(flac) => format!("FLAC of {} bits", flac.bits()),
+            Codec::Mpeg(mpeg) => mpeg.name(),
             Codec::Integers { bits, .. } => format!("PCM of {bits} bits"),
             Codec::Samples(format, _) if format.is_float() => {
                 format!("PCM of {} bit floats", format.bits())
@@ -91,9 +107,8 @@ const LEAD: usize = 4096;
 /// Samples per channel of an AAC frame.
 const AAC_FRAME: u32 = 1024;
 
-/// Finds the first audio track of a file. `None` is for files of formats and
-/// codecs that are not decoded packet by packet, which are not looked at any
-/// further.
+/// Finds the first audio track of a file. `None` if the file is not of a kind that is
+/// known here.
 pub fn open(source: Box<dyn Source>) -> Result<Option<Track>, String> {
     open_with(source, Options::default())
 }
@@ -115,44 +130,51 @@ pub fn open_with(
             options.dts,
         )?)
     } else if let Some(row) = find_ac3(&mut source, &start, length, 0).map_err(failed)? {
-        Some(Track::ac3(row.packets(source).map_err(failed)?, row.container, options.ac3)?)
+        let packets = row.packets(source).map_err(failed)?;
+        Some(Track::ac3(packets, row.container, options.ac3)?)
     } else if oc_caf::is_caf(head) {
-        Some(caf(source)?)
+        Some(caf(source, options)?)
     } else if oc_mkv::is_mkv(head) {
-        mkv(source, options)?
+        Some(mkv(source, options)?)
     } else if is_mp4(head) {
-        mp4(source, options)?
+        Some(mp4(source, options)?)
     } else if head.starts_with(b"RIFF") && head.get(8..12) == Some(b"WAVE") {
-        Some(wave(source)?)
-    } else if head.starts_with(b"RIFF") {
-        avi(source, options)?
-    } else if is_program_stream(head) {
-        match program(source, head)? {
-            Some((form, packets)) => Some(Track::of_units(packets, form, PROGRAM, options)?),
-            None => None,
+        match flac::wave(&mut source)? {
+            Some(file) => Some(file.track(source)?),
+            None => Some(wave(source)?),
         }
-    } else if oc_ts::is_ts(head) {
-        transport(source, options)?
     } else if head.starts_with(b"OggS") {
+        Some(ogg(source)?)
+    } else if oc_avi::is_avi(head) {
+        Some(avi(source, options)?)
+    } else if head.starts_with(b"RIFF") {
         None
+    } else if is_program_stream(head) {
+        // Before transport streams, as a small file can look like one by chance.
+        Some(program(source, options)?)
+    } else if flac::is_flac(&mut source)? {
+        // Before the others, as it has checksums and they can be there by chance.
+        Some(flac::file(source)?)
+    } else if oc_ts::is_ts(head) {
+        Some(transport(source, options)?)
     } else if let Some(row) = find_ac3(&mut source, &start, length, LEAD).map_err(failed)? {
         // A recording that starts in the middle of a frame.
         let mut packets = row.packets(source).map_err(failed)?;
         packets.left_out = true;
         Some(Track::ac3(packets, row.container, options.ac3)?)
     } else {
-        adts(source, head, length)?
+        raw(source, length)?
     };
-    if track.as_ref().is_some_and(|track| track.sample_rate == 0) {
+    let Some(mut track) = track else {
+        return Ok(None);
+    };
+    if track.sample_rate == 0 {
         return Err("the sound has a sample rate of 0".into());
     }
-    // The packets of an MP4 file can be anywhere, so its table could name the
-    // same ones over and over, and a small file hold endless audio.
-    let size = track.as_ref().and_then(|track| track.packets.totals());
-    if size.is_some_and(|(_, bytes)| bytes > length) {
-        return Err("the packets of the track are larger than the file".into());
+    if track.packets.are_larger_than_the_file().map_err(failed)? {
+        return Err(TOO_LARGE.into());
     }
-    Ok(track)
+    Ok(Some(track))
 }
 
 /// QuickTime files can do without a `ftyp`.
@@ -256,22 +278,7 @@ impl Track {
         let [identification, comment, setup] = parts[..] else {
             return Err(format!("{} Vorbis headers, not 3", parts.len()));
         };
-        let decoder = oc_vorbis::Decoder::from_headers(identification, comment, setup);
-        let decoder = Box::new(decoder.map_err(failed)?);
-        let info = decoder.info().ok_or("Vorbis headers without a format")?;
-        Ok(Track {
-            channels: info.channels,
-            sample_rate: info.sample_rate,
-            mask: 0,
-            codec: Codec::Vorbis {
-                decoder,
-                longest: (info.blocksize_0.max(info.blocksize_1) / 2) as u32,
-            },
-            container,
-            skip: 0,
-            length: None,
-            packets,
-        })
+        vorbis::track([identification, comment, setup], container, packets)
     }
 
     /// The most samples per channel there can be: what the container says, but
@@ -279,13 +286,18 @@ impl Track {
     pub fn most_frames(&self) -> u64 {
         let longest = match &self.codec {
             Codec::Alac(config) => config.frame_length,
-            Codec::Vorbis { longest, .. } => *longest,
+            Codec::Vorbis(vorbis) => vorbis.longest(),
+            Codec::Opus(_) => opus::LONGEST,
+            // A file has no list of packets.
+            Codec::Flac(flac) if flac.is_file() => return self.length.unwrap_or(u64::MAX),
+            Codec::Flac(_) => flac::LONGEST,
+            Codec::Mpeg(_) => mpeg::LONGEST,
             Codec::Dts(_) => Dts::LONGEST,
             Codec::Ac3(_) => Ac3::PACKET,
             _ => AAC_FRAME,
         };
-        let room = match self.packets.totals() {
-            Some((count, _)) => count * u64::from(longest),
+        let room = match self.packets.count() {
+            Some(count) => count * u64::from(longest),
             None => u64::MAX,
         };
         self.length.unwrap_or(u64::MAX).min(room)
@@ -340,30 +352,11 @@ impl Track {
                     },
                 )
             }
-            Codec::Vorbis { decoder, longest } => {
-                let order = oc_vorbis::wave_output_order(channels);
-                let decode = |packet: &[u8], out: &mut Vec<f32>| {
-                    let samples = decoder.decode_packet(packet).map_err(|e| e.to_string())?;
-                    if order.is_empty() {
-                        out.extend(samples);
-                    } else {
-                        let frames = samples.chunks_exact(channels);
-                        out.extend(frames.flat_map(|frame| order.iter().map(|&c| frame[c])));
-                    }
-                    Ok(packet.len())
-                };
-                play(
-                    packets,
-                    &mut span,
-                    channels,
-                    *longest,
-                    decode,
-                    |silent, s| {
-                        writer.silence(silent, s.len())?;
-                        writer.floats(s)
-                    },
-                )
-            }
+            Codec::Vorbis(vorbis) => vorbis.play(packets, &mut span, writer),
+            Codec::Opus(opus) => opus.play(packets, &mut span, writer),
+            Codec::Flac(flac) => flac.decode_into(packets, &mut span, writer),
+            Codec::Mpeg(mpeg) => mpeg.play(packets, &mut span, writer),
+            Codec::Ac3(ac3) => surround::play(ac3, packets, &mut span, writer),
             Codec::Dts(dts) => {
                 dts.start();
                 let length = dts.info.unit as u32;
@@ -382,15 +375,6 @@ impl Track {
                 };
                 played.left_out |= dts.is_damaged();
                 Ok(played)
-            }
-            Codec::Ac3(ac3) => {
-                ac3.start();
-                let length = ac3.length();
-                let decode = |packet: &[u8], out: &mut Vec<f32>| ac3.decode(packet, out);
-                play(packets, &mut span, channels, length, decode, |silent, s| {
-                    writer.silence(silent, s.len())?;
-                    writer.floats(s)
-                })
             }
             Codec::Integers {
                 bits,
@@ -443,10 +427,36 @@ impl Track {
     }
 }
 
-fn caf(mut source: Box<dyn Source>) -> Result<Track, String> {
+/// The first stream of an Ogg file that can be decoded.
+fn ogg(mut source: Box<dyn Source>) -> Result<Track, String> {
+    let starts = |packet: &[u8]| {
+        opus::MAPPING.is_start(packet)
+            || vorbis::MAPPING.is_start(packet)
+            || flac::MAPPING.is_start(packet)
+    };
+    let found = pages::find(&mut source, starts);
+    let found = found.map_err(|error| format!("reading: {error}"))?;
+    let (serial, packet) =
+        found.ok_or("no stream in this Ogg file has a codec that can be decoded")?;
+    if opus::MAPPING.is_start(&packet) {
+        opus::ogg(source, serial, &packet)
+    } else if vorbis::MAPPING.is_start(&packet) {
+        vorbis::ogg(source, serial)
+    } else {
+        flac::ogg(source, serial, &packet)
+    }
+}
+
+fn caf(mut source: Box<dyn Source>, options: Options) -> Result<Track, String> {
     let index = oc_caf::Index::open(&mut source).map_err(|error| error.to_string())?;
     let description = index.description;
     let (start, length) = index.data;
+    let places = index.packets.iter().map(|packet| Place {
+        offset: packet.offset,
+        size: packet.size,
+        frames: packet.frames,
+        trim: 0,
+    });
     let mut track = match &description.format {
         b"alac" if index.packets.is_empty() && index.frames.is_none() && length > 0 => {
             // A recording that was interrupted before the list was written.
@@ -458,14 +468,20 @@ fn caf(mut source: Box<dyn Source>) -> Result<Track, String> {
             track
         }
         b"alac" => {
-            let places = index.packets.iter().map(|packet| Place {
-                offset: packet.offset,
-                size: packet.size,
-                frames: packet.frames,
-                trim: 0,
-            });
             let packets = Packets::of_places(source, places.collect());
             Track::alac(&index.cookie, "CAF", packets)?
+        }
+        b"ac-3" | b"ec-3" => {
+            let packets = Packets::of_places(source, places.collect());
+            Track::ac3(packets, "CAF", options.ac3)?
+        }
+        b"opus" => {
+            let head = oc_opus::Head::plain(description.channels as usize);
+            let head = head.map_err(|error| error.to_string())?;
+            opus::track(head, "CAF", Packets::of_places(source, places.collect()))
+        }
+        b"flac" => {
+            flac::packets(&index.cookie, "CAF", source, places.collect())?
         }
         b"lpcm" => linear(source, &index)?,
         other => {
@@ -659,7 +675,7 @@ pub fn probe_ac3(mut source: Box<dyn Source>) -> Result<Option<Ac3File>, String>
     let row = find_ac3(&mut source, &start, length, within).map_err(failed)?;
     let (container, mut packets) = match row {
         Some(row) => (row.container, row.packets(source).map_err(failed)?),
-        None => match program(source, &start)? {
+        None => match program_units(source, &start)? {
             Some((Form::Ac3, packets)) => (PROGRAM, packets),
             _ => return Ok(None),
         },
@@ -695,7 +711,7 @@ pub fn probe_dts(mut source: Box<dyn Source>) -> Result<Option<DtsFile>, String>
     let row = find_dts(&mut source, &start, length).map_err(failed)?;
     let (container, mut packets) = match row {
         Some(row) => (row.container, row.packets(source).map_err(failed)?),
-        None => match program(source, &start)? {
+        None => match program_units(source, &start)? {
             Some((Form::Dts, packets)) => (PROGRAM, packets),
             _ => return Ok(None),
         },
@@ -713,56 +729,81 @@ pub fn probe_dts(mut source: Box<dyn Source>) -> Result<Option<DtsFile>, String>
     }))
 }
 
-/// The first sound of an MPEG transport stream. Access units do not have to start with
-/// a PES packet, so they are found as in a raw stream.
-fn transport(mut source: Box<dyn Source>, options: Options) -> Result<Option<Track>, String> {
-    let tracks = oc_ts::find_tracks(&mut source).map_err(|error| error.to_string())?;
-    let Some(track) = tracks.iter().find(|track| track.is_audio()) else {
-        return Ok(None);
-    };
-    let form = match track.codec {
-        oc_ts::Codec::Dts => Form::Dts,
-        oc_ts::Codec::Ac3 | oc_ts::Codec::Eac3 => Form::Ac3,
-        _ => return Ok(None),
-    };
+/// The first sound of an MPEG transport stream. Frames do not have to start with a PES
+/// packet, so most are found as in a raw stream, and nobody knows its length.
+fn transport(mut source: Box<dyn Source>, options: Options) -> Result<Track, String> {
+    const END: u64 = u64::MAX;
+    let tracks = oc_ts::find_tracks(&mut source).map_err(|error| format!("reading: {error}"))?;
+    let mut tracks = tracks.iter();
+    let track = tracks.find(|track| track.is_audio());
+    let track = track.ok_or("MPEG-TS has no audio track")?;
     let stream = oc_ts::ElementaryStream::new(source, track.pid);
     let stream = stream.map_err(|error| error.to_string())?;
     let damage = stream.damage();
-    // Nobody knows its length.
-    let packets = Packets::of_units(Box::new(stream), form, 0, u64::MAX);
-    let mut packets = packets.map_err(|error| error.to_string())?;
-    packets.damage = Some(damage);
-    Track::of_units(packets, form, "MPEG-TS", options).map(Some)
-}
-
-/// The first sound of an AVI file, if it is AC-3 or DTS.
-fn avi(mut source: Box<dyn Source>, options: Options) -> Result<Option<Track>, String> {
-    // Anything wrong is for the reader of the other formats to say.
-    let Some(sound) = oc_avi::find_sound(&mut source).ok().flatten() else {
-        return Ok(None);
+    let of_units = |form, stream| {
+        let packets = Packets::of_units(Box::new(stream), form, 0, END);
+        let packets = packets.map_err(|error| format!("reading: {error}"))?;
+        Track::of_units(packets, form, "MPEG-TS", options)
     };
-    let form = match sound.format_tag {
-        0x2000 => Form::Ac3,
-        0x2001 => Form::Dts,
-        _ => return Ok(None),
+    let mut found = match track.codec {
+        oc_ts::Codec::Opus => opus::ts(stream, &track.descriptors)?,
+        oc_ts::Codec::Dts => of_units(Form::Dts, stream)?,
+        oc_ts::Codec::Ac3 | oc_ts::Codec::Eac3 => of_units(Form::Ac3, stream)?,
+        oc_ts::Codec::AacAdts => {
+            let track = adts(Box::new(stream), 0, END, "MPEG-TS")?;
+            track.ok_or("no ADTS frames found")?
+        }
+        oc_ts::Codec::Mpeg1Audio | oc_ts::Codec::Mpeg2Audio => {
+            mpeg_audio(in_blocks(Box::new(stream), (0, END), 1), "MPEG-TS")?
+        }
+        other => {
+            let name = other.name();
+            return Err(format!("unsupported MPEG-TS audio codec {name}"));
+        }
     };
-    let packets = joined(source, form, &sound.places, sound.cut)?;
-    Track::of_units(packets, form, "AVI", options).map(Some)
+    found.packets.damage = Some(damage);
+    Ok(found)
 }
 
 const PROGRAM: &str = "an MPEG program stream";
 
-/// The first AC-3 or DTS of a program stream. `start` is that of the file.
-fn program(mut source: Box<dyn Source>, start: &[u8]) -> Result<Option<(Form, Packets)>, String> {
+/// The first sound of a program stream that can be decoded.
+fn program(mut source: Box<dyn Source>, options: Options) -> Result<Track, String> {
+    let found = find_sound(&mut source).map_err(|error| format!("reading: {error}"))?;
+    let found = found.ok_or("no sound in this MPEG program stream can be decoded")?;
+    match found.sound {
+        Sound::Units(form) => {
+            let packets = joined(source, form, &found.places, found.damaged)?;
+            Track::of_units(packets, form, PROGRAM, options)
+        }
+        Sound::Mpeg => {
+            let mut packets = Packets::of_places(source, places(&found.places));
+            packets.left_out = found.damaged;
+            mpeg_audio(packets, PROGRAM)
+        }
+    }
+}
+
+/// The AC-3 or DTS of a program stream, if that is its first sound. `start` is that of
+/// the file.
+fn program_units(
+    mut source: Box<dyn Source>,
+    start: &[u8],
+) -> Result<Option<(Form, Packets)>, String> {
     if !is_program_stream(start) {
         return Ok(None);
     }
     let found = find_sound(&mut source).map_err(|error| format!("reading: {error}"))?;
-    let Some(sound) = found else {
-        return Ok(None);
-    };
-    let packets = joined(source, sound.form, &sound.places, sound.damaged)?;
-    Ok(Some((sound.form, packets)))
+    match found {
+        Some(found) => match found.sound {
+            Sound::Units(form) => {
+                let packets = joined(source, form, &found.places, found.damaged)?;
+                Ok(Some((form, packets)))
+            }
+            Sound::Mpeg => Ok(None),
+        },
+        None => Ok(None),
+    }
 }
 
 /// Access units in parts that end anywhere.
@@ -780,81 +821,153 @@ fn joined(
     Ok(packets)
 }
 
+fn places(places: &[(u64, u32)]) -> Vec<Place> {
+    let place = |&(offset, size): &(u64, u32)| Place {
+        offset,
+        size,
+        ..Place::default()
+    };
+    places.iter().map(place).collect()
+}
+
+/// MPEG audio of a container that says it is that.
+fn mpeg_audio(bytes: Packets, container: &'static str) -> Result<Track, String> {
+    mpeg::open(bytes, container)?.ok_or("no MPEG audio could be decoded".into())
+}
+
+/// The first sound of an AVI file.
+fn avi(mut source: Box<dyn Source>, options: Options) -> Result<Track, String> {
+    let sound = oc_avi::find_sound(&mut source).map_err(|error| error.to_string())?;
+    let sound = sound.ok_or("AVI has no audio track")?;
+    if sound.places.is_empty() {
+        return Err("the audio track has no packets".into());
+    }
+    let of_units = |source, form| {
+        let packets = joined(source, form, &sound.places, sound.cut)?;
+        Track::of_units(packets, form, "AVI", options)
+    };
+    if let Some((_, mask)) = flac::wave_format(&sound.format) {
+        let mut track = flac::avi(&sound.extradata, mask, source, places(&sound.places))?;
+        track.packets.left_out |= sound.cut;
+        return Ok(track);
+    }
+    match (sound.codec, sound.format_tag) {
+        (_, 0x2000) => of_units(source, Form::Ac3),
+        (_, 0x2001) => of_units(source, Form::Dts),
+        (oc_avi::Codec::Aac, _) if sound.extradata.is_empty() => {
+            Err("AVI AAC track has no AudioSpecificConfig".into())
+        }
+        (oc_avi::Codec::Aac, _) => {
+            let config = oc_aac::parse_audio_specific_config(&sound.extradata);
+            let config = config.map_err(|error| error.to_string())?;
+            let mut packets = Packets::of_places(source, places(&sound.places));
+            packets.left_out = sound.cut;
+            Ok(Track::aac(config, "AVI", packets))
+        }
+        (oc_avi::Codec::Mp3 | oc_avi::Codec::MpegAudio, _) => {
+            let mut packets = Packets::of_places(source, places(&sound.places));
+            packets.left_out = sound.cut;
+            mpeg_audio(packets, "AVI")
+        }
+        (oc_avi::Codec::Pcm | oc_avi::Codec::IeeeFloat, _) => {
+            // The same as in a WAVE file.
+            let size = (sound.format.len() as u32).to_le_bytes();
+            let header = [b"RIFF\0\0\0\0WAVEfmt ", &size[..], &sound.format];
+            let data: &[u8] = b"\0data\0\0\0\0";
+            let header = [&header.concat(), &data[1 - sound.format.len() % 2..]].concat();
+            let format = oc_wav::Index::open(&mut Cursor::new(header));
+            let format = format.map_err(|error| error.to_string())?;
+            let stream = Joined::new(source, &sound.places);
+            let index = oc_wav::Index {
+                data: (0, stream.len()),
+                cut: sound.cut,
+                ..format
+            };
+            Ok(samples(Box::new(stream), "AVI", index))
+        }
+        (other, _) => Err(match other.name() {
+            "unknown" => format!("unsupported AVI audio codec {}", sound.codec_tag),
+            name => format!("unsupported AVI audio codec {} ({name})", sound.codec_tag),
+        }),
+    }
+}
+
 fn wave(mut source: Box<dyn Source>) -> Result<Track, String> {
     let file = oc_wav::Index::open(&mut source).map_err(|error| error.to_string())?;
-    Ok(Track {
+    Ok(samples(source, "WAVE", file))
+}
+
+/// The samples of a WAVE file, or those of another that says the same of them.
+fn samples(source: Box<dyn Source>, container: &'static str, file: oc_wav::Index) -> Track {
+    let frame = file.channels as usize * file.format.bytes();
+    let mut packets = in_blocks(source, file.data, frame);
+    packets.left_out = file.cut;
+    Track {
         channels: file.channels as usize,
         sample_rate: file.sample_rate,
         mask: 0,
         codec: Codec::Samples(file.format, true),
-        container: "WAVE",
+        container,
         skip: 0,
         length: None,
-        packets: {
-            let frame = file.channels as usize * file.format.bytes();
-            let mut packets = in_blocks(source, file.data, frame);
-            packets.left_out = file.cut;
-            packets
-        },
-    })
+        packets,
+    }
 }
 
-fn mkv(source: Box<dyn Source>, options: Options) -> Result<Option<Track>, String> {
+fn mkv(source: Box<dyn Source>, options: Options) -> Result<Track, String> {
     let movie = oc_mkv::IndexedMovie::open(source).map_err(|error| error.to_string())?;
     let Some(track) = movie.audio_track() else {
-        return Err("Matroska has no audio track".to_string());
+        return Err("Matroska has no audio track".into());
     };
     let (id, private) = (track.codec_id.clone(), track.codec_private.to_vec());
-    let is_dts = is_matroska_dts(&id);
-    let is_ac3 = is_matroska_ac3(&id);
-    if !is_dts && !is_ac3 && !matches!(&id[..], "A_ALAC" | "A_AAC" | "A_VORBIS") {
-        return Ok(None);
-    }
+    let (is_dts, is_ac3) = (is_matroska_dts(&id), is_matroska_ac3(&id));
+    let is_mpeg = matches!(&id[..], "A_MPEG/L1" | "A_MPEG/L2" | "A_MPEG/L3");
     let index = movie.track_index(track.number).unwrap_or(0);
     let unpack = movie.frame_decoder(index).map_err(|e| e.to_string())?;
     let (delay, damaged) = (track.codec_delay_ns, movie.is_damaged());
-    if is_dts {
+    if is_dts || is_ac3 || is_mpeg {
         let of_track = movie.places().iter().filter(|place| place.track == index);
         let of_track = of_track.filter(|place| !place.discardable);
-        let places = of_track.map(|place| Place {
-            offset: place.offset,
-            size: place.size as u32,
-            frames: 0,
-            trim: 0,
-        });
-        let places = places.collect();
+        let (places, paddings): (Vec<Place>, Vec<i64>) = of_track
+            .map(|place| {
+                let here = Place {
+                    offset: place.offset,
+                    size: place.size as u32,
+                    ..Place::default()
+                };
+                (here, place.discard_padding_ns)
+            })
+            .unzip();
         let mut packets = Packets::of_places(movie.into_source(), places);
         packets.unpack = Some(unpack);
         packets.left_out = damaged;
-        let mut found = Track::dts(packets, "Matroska", options.dts)?;
-        found.skip = rescale(delay, u64::from(found.sample_rate), 1_000_000_000);
-        return Ok(Some(found));
-    }
-    if is_ac3 {
-        let of_track = movie.places().iter().filter(|place| place.track == index);
-        let of_track = of_track.filter(|place| !place.discardable);
-        let places: Vec<_> = of_track.copied().collect();
-        // What is trimmed is in samples, and the packets say how many a second has.
-        let in_samples = |ns: i64, rate: u32| {
-            let count = rescale(ns.unsigned_abs(), u64::from(rate), 1_000_000_000);
-            i64::try_from(count).unwrap_or(i64::MAX) * ns.signum()
+        let mut found = match () {
+            _ if is_dts => Track::dts(packets, "Matroska", options.dts)?,
+            _ if is_ac3 => Track::ac3(packets, "Matroska", options.ac3)?,
+            _ => mpeg_audio(packets, "Matroska")?,
         };
-        let with_rate = |rate| {
-            let places = places.iter().map(|place| Place {
-                offset: place.offset,
-                size: place.size as u32,
-                frames: 0,
-                trim: in_samples(place.discard_padding_ns, rate),
-            });
-            places.collect::<Vec<_>>()
-        };
-        let mut packets = Packets::of_places(movie.into_source(), with_rate(0));
-        packets.unpack = Some(unpack);
-        packets.left_out = damaged;
-        let mut found = Track::ac3(packets, "Matroska", options.ac3)?;
-        found.packets.set_places(with_rate(found.sample_rate));
-        found.skip = rescale(delay, u64::from(found.sample_rate), 1_000_000_000);
-        return Ok(Some(found));
+        let rate = u64::from(found.sample_rate);
+        let frames = |ns: u64| rescale(ns, rate, 1_000_000_000);
+        match &found.codec {
+            // What the stream says itself is more exact.
+            Codec::Mpeg(mpeg) if mpeg.is_trimmed() => {}
+            Codec::Dts(_) | Codec::Ac3(_) => {
+                let trim = |ns: i64| {
+                    let trim = i64::try_from(frames(ns.unsigned_abs())).unwrap_or(i64::MAX);
+                    trim * ns.signum()
+                };
+                found.packets.set_trims(paddings.into_iter().map(trim));
+                found.skip = frames(delay);
+            }
+            _ => {
+                let paddings = paddings.iter().map(|&ns| ns.max(0).unsigned_abs());
+                let padding = paddings.fold(0, u64::saturating_add);
+                let trims = frames(delay).saturating_add(frames(padding));
+                found.length = found.length.map(|length| length.saturating_sub(trims));
+                found.skip = frames(delay);
+            }
+        }
+        return Ok(found);
     }
     let mut found = match &id[..] {
         "A_ALAC" => Track::alac(&private, "Matroska", Packets::none())?,
@@ -863,16 +976,24 @@ fn mkv(source: Box<dyn Source>, options: Options) -> Result<Option<Track>, Strin
             let config = config.map_err(|error| error.to_string())?;
             Track::aac(config, "Matroska", Packets::none())
         }
-        _ => Track::vorbis(&private, "Matroska", Packets::none())?,
+        "A_OPUS" => {
+            let head = oc_opus::Head::parse(&private).map_err(|error| error.to_string())?;
+            opus::track(head, "Matroska", Packets::none())
+        }
+        "A_FLAC" => flac::track(&private, "Matroska", Packets::none())?,
+        "A_VORBIS" => Track::vorbis(&private, "Matroska", Packets::none())?,
+        other => return Err(format!("unsupported Matroska audio codec {other}")),
     };
     let rate = u64::from(found.sample_rate);
     let mut places = Vec::new();
     let of_track = movie.places().iter().filter(|place| place.track == index);
     let mut of_track = of_track.filter(|place| !place.discardable).peekable();
     while let Some(place) = of_track.next() {
-        // How long a packet is, only Vorbis does not say.
+        // How long a packet is, Vorbis does not say, and FLAC only in the packet.
         let time = match (&found.codec, of_track.peek()) {
-            (Codec::Vorbis { .. }, Some(next)) => next.pts_ns.saturating_sub(place.pts_ns).max(0),
+            (Codec::Vorbis(_) | Codec::Flac(_), Some(next)) => {
+                next.pts_ns.saturating_sub(place.pts_ns).max(0)
+            }
             _ => 0,
         };
         let frames = |ns: u64| rescale(ns, rate, 1_000_000_000);
@@ -885,10 +1006,32 @@ fn mkv(source: Box<dyn Source>, options: Options) -> Result<Option<Track>, Strin
             trim: trim * place.discard_padding_ns.signum(),
         });
     }
+    // Another segment can have the track go on in another format (RFC 9639, 10.2).
+    let mut headers = VecDeque::new();
+    let number = track.number;
+    for (i, next) in movie.tracks().iter().enumerate().skip(index + 1) {
+        if id != "A_FLAC" || next.number != number || next.codec_id != id {
+            continue;
+        }
+        let unpack = movie.frame_decoder(i).map_err(|e| e.to_string())?;
+        let header = flac::header(Some(&next.codec_private));
+        headers.push_back((places.len() as u64, header, Some(unpack)));
+        let of_track = movie.places().iter().filter(|place| place.track == i);
+        places.extend(
+            of_track
+                .filter(|place| !place.discardable)
+                .map(|place| Place {
+                    offset: place.offset,
+                    size: place.size as u32,
+                    ..Place::default()
+                }),
+        );
+    }
     if places.is_empty() {
         return Err("the audio track has no packets".into());
     }
     found.packets = Packets::of_places(movie.into_source(), places);
+    found.packets.headers = headers;
     found.packets.unpack = Some(unpack);
     found.packets.left_out = damaged;
     // Matroska carries the encoder delay as CodecDelay (no composition offset
@@ -897,10 +1040,14 @@ fn mkv(source: Box<dyn Source>, options: Options) -> Result<Option<Track>, Strin
     if id != "A_VORBIS" {
         found.skip = rescale(delay, rate, 1_000_000_000);
     }
-    Ok(Some(found))
+    if let (Codec::Opus(opus), 0) = (&found.codec, delay) {
+        // The same number, if the file left out the one of Matroska.
+        found.skip = opus.head().pre_skip.into();
+    }
+    Ok(found)
 }
 
-fn mp4(mut source: Box<dyn Source>, options: Options) -> Result<Option<Track>, String> {
+fn mp4(mut source: Box<dyn Source>, options: Options) -> Result<Track, String> {
     let movie = oc_mp4::read(&mut source).map_err(|error| error.to_string())?;
     let track = movie.audio_track().ok_or("MP4 has no audio track")?;
     let entry = track
@@ -908,8 +1055,14 @@ fn mp4(mut source: Box<dyn Source>, options: Options) -> Result<Option<Track>, S
         .as_ref()
         .ok_or("audio track has no sample entry")?;
     let alac = &entry.fourcc == b"alac";
-    if !alac && &entry.fourcc != b"mp4a" && !entry.is_dts() && !entry.is_ac3() {
-        return Ok(None);
+    let (opus, flac) = (&entry.fourcc == b"Opus", &entry.fourcc == b"fLaC");
+    // It has entries of its own, or one for AAC that says so inside.
+    let mpeg = matches!(&entry.fourcc, b".mp3" | b"mp3 ")
+        || matches!(entry.object_type_indication(), Some(0x69 | 0x6B));
+    let other = entry.is_dts() || entry.is_ac3() || &entry.fourcc == b"mp4a";
+    if !alac && !opus && !flac && !mpeg && !other {
+        let name = entry.codec_name();
+        return Err(format!("unsupported audio sample entry {name}"));
     }
     let mut times = track
         .stts
@@ -947,11 +1100,45 @@ fn mp4(mut source: Box<dyn Source>, options: Options) -> Result<Option<Track>, S
         let (skip, length) = presented(track, movie.timescale, found.sample_rate);
         (found.skip, found.length) = (skip, length);
         found
-    } else {
-        // MPEG audio in an `mp4a` entry is not decoded here.
-        if matches!(entry.object_type_indication(), Some(0x69 | 0x6B)) {
-            return Ok(None);
+    } else if opus {
+        let content = entry.opus_config.as_deref();
+        let content = content.ok_or("the Opus track has no dOps box")?;
+        let head = oc_opus::Head::parse_box(content).map_err(|error| error.to_string())?;
+        let pre_skip = u64::from(head.pre_skip);
+        let mut found = opus::track(head, "MP4", packets);
+        let (skip, length) = presented(track, movie.timescale, found.sample_rate);
+        (found.skip, found.length) = (skip, length);
+        if track.edit_list.is_empty() {
+            found.skip = pre_skip;
+            found.length = length.map(|length| length.saturating_sub(pre_skip));
         }
+        found
+    } else if flac {
+        let blocks = entry.flac_blocks.as_deref();
+        let blocks = blocks.ok_or("the FLAC track has no dfLa box")?;
+        // Other entries are for other formats.
+        let entries = std::iter::once(entry).chain(&track.more_entries);
+        let headers = entries.map(|entry| flac::header(entry.flac_blocks.as_deref()));
+        let headers: Vec<Arc<[u8]>> = headers.collect();
+        let unknown = flac::header(None);
+        for (sample, number) in track.entry_changes() {
+            let header = headers.get(number).unwrap_or(&unknown).clone();
+            packets.headers.push_back((sample as u64, header, None));
+        }
+        let mut found = flac::track(blocks, "MP4", packets)?;
+        let (skip, length) = presented(track, movie.timescale, found.sample_rate);
+        (found.skip, found.length) = (skip, length);
+        found
+    } else if mpeg {
+        let mut found = mpeg_audio(packets, "MP4")?;
+        if !matches!(&found.codec, Codec::Mpeg(mpeg) if mpeg.is_trimmed()) {
+            let (skip, length) = presented(track, movie.timescale, found.sample_rate);
+            let all = found.length.unwrap_or(0).saturating_sub(skip);
+            found.length = Some(length.map_or(all, |length| length.min(all)));
+            found.skip = skip;
+        }
+        found
+    } else {
         let asc = entry.audio_specific_config();
         let asc = asc.ok_or("audio sample entry has no AudioSpecificConfig")?;
         let config = oc_aac::parse_audio_specific_config(asc).map_err(|e| e.to_string())?;
@@ -973,40 +1160,58 @@ fn mp4(mut source: Box<dyn Source>, options: Options) -> Result<Option<Track>, S
         // Those of the table are not samples.
         found.packets.forget_lengths();
     }
-    Ok(Some(found))
+    Ok(found)
 }
 
-fn adts(source: Box<dyn Source>, head: &[u8], length: u64) -> Result<Option<Track>, String> {
-    // Tags before and after the sound.
-    let start = oc_mp3::skip_id3v2(head) as u64;
-    let mut source = source;
-    let mut tail = Vec::new();
-    let tag = length.saturating_sub(128).max(start);
-    let read = source.seek(SeekFrom::Start(tag));
-    read.and_then(|_| source.read_to_end(&mut tail))
-        .map_err(|error| error.to_string())?;
-    let end = if tail.starts_with(b"TAG") {
-        tag
-    } else {
-        length
+/// AAC or MPEG audio without a container, maybe with tags before and after it.
+fn raw(mut source: Box<dyn Source>, length: u64) -> Result<Option<Track>, String> {
+    let failed = |error: std::io::Error| format!("reading: {error}");
+    let mut from = 0;
+    let head = loop {
+        let head = read_start(&mut source, from, length - from).map_err(failed)?;
+        match oc_mp3::id3v2_length(&head) as u64 {
+            size if size > 0 && size < length - from => from += size,
+            _ => break head,
+        }
     };
+    let tail = length.saturating_sub(oc_mp3::TAIL as u64).max(from);
+    let tail = read_start(&mut source, tail, length - tail).map_err(failed)?;
+    let to = length.saturating_sub(oc_mp3::tags_at_end(&tail) as u64);
+    let to = to.max(from);
 
+    // Any bytes can look like a header of either, so the first one counts.
+    let aac = first_adts(&head).map(|(at, _)| at);
+    if mpeg::first_frame(&head).map_or(aac.is_some(), |at| aac.is_some_and(|aac| aac < at)) {
+        return adts(source, from, to, "ADTS");
+    }
+    mpeg::open(in_blocks(source, (from, to - from), 1), "a raw stream")
+}
+
+/// The first ADTS frame that another one follows, or the end.
+fn first_adts(data: &[u8]) -> Option<(usize, oc_aac::AdtsHeader)> {
+    let starts = (0..data.len()).filter(|&at| data[at] == 0xFF);
+    starts.into_iter().find_map(|at| {
+        let header = oc_aac::parse_adts(&data[at..]).ok()?;
+        let next = data.get(at + header.frame_length..).unwrap_or_default();
+        (next.len() < 2 || (next[0] == 0xFF && next[1] & 0xF6 == 0xF0)).then_some((at, header))
+    })
+}
+
+/// AAC frames with a header each, between these two places.
+fn adts(
+    mut source: Box<dyn Source>,
+    from: u64,
+    to: u64,
+    container: &'static str,
+) -> Result<Option<Track>, String> {
+    let failed = |error: std::io::Error| format!("reading: {error}");
+    let head = read_start(&mut source, from, to - from).map_err(failed)?;
     // The first frame says what all of them are.
-    let from = head.get(start as usize..).unwrap_or_default();
-    let first = (0..from.len())
-        .filter(|&at| from[at] == 0xFF)
-        .find_map(|at| {
-            let header = oc_aac::parse_adts(&from[at..]).ok()?;
-            // A second one where it says, or the end, or too far to see.
-            let next = from.get(at + header.frame_length..).unwrap_or_default();
-            (next.len() < 2 || (next[0] == 0xFF && next[1] & 0xF6 == 0xF0)).then_some((at, header))
-        });
-    let Some((at, header)) = first else {
+    let Some((at, header)) = first_adts(&head) else {
         return Ok(None);
     };
-    let packets = Packets::of_adts(source, start + at as u64, end);
-    let packets = packets.map_err(|error| error.to_string())?;
-    Ok(Some(Track::aac(header.config, "ADTS", packets)))
+    let packets = Packets::of_adts(source, from + at as u64, to).map_err(failed)?;
+    Ok(Some(Track::aac(header.config, container, packets)))
 }
 
 /// The samples per channel to skip and to present, from the time table and the

@@ -143,6 +143,8 @@ if ($LASTEXITCODE -eq 0 -and $out -match 'RIFF AVI' -and $out -match 'hevc' -and
 # --- named rejections ---
 $mjpg = Join-Path $avi 'mjpg.avi'
 & $ff -hide_banner -loglevel error -y -f lavfi -i 'mandelbrot=size=128x128:rate=5' -frames:v 2 -pix_fmt yuv420p -c:v mjpeg $mjpg 2>$null
+# ocdecode decodes HEVC only; MJPEG AVI files decode through ocmjpegdecode
+# (tests/mjpeg.ps1).
 Expect-Fail 'reject-mjpeg-video' @($ocdec, $mjpg, (Join-Path $avi 'unused.yuv')) 'unsupported AVI video codec MJPG'
 $adpcm = Join-Path $avi 'adpcm.avi'
 & $ff -hide_banner -loglevel error -y -f lavfi -i 'sine=frequency=440:sample_rate=48000' -t 0.3 -c:a adpcm_ms $adpcm 2>$null

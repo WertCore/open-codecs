@@ -175,7 +175,8 @@ impl Codec {
     }
 
     /// Stable short name, also used as the `oc-codecs` registry id for codecs
-    /// the registry ships (`"hevc"`, `"avc"`, `"vp8"`, `"vp9"`, `"av1"`).
+    /// the registry ships (`"hevc"`, `"avc"`, `"vp8"`, `"vp9"`, `"av1"`,
+    /// `"mjpeg"`).
     pub fn name(self) -> &'static str {
         match self {
             Codec::Avc => "avc",
@@ -203,6 +204,7 @@ impl Codec {
             Codec::Vp8 => Some("vp8"),
             Codec::Vp9 => Some("vp9"),
             Codec::Av1 => Some("av1"),
+            Codec::Mjpeg => Some("mjpeg"),
             _ => None,
         }
     }
@@ -793,7 +795,8 @@ fn parse_strl<'a>(
         }
     }
     let strh = strh.ok_or(Error::Malformed("stream has no strh header"))?;
-    if strh.len() < 56 {
+    // Older writers leave out `rcFrame`, the last eight bytes.
+    if strh.len() < 48 {
         return Err(Error::Truncated("strh header"));
     }
     let fcc_type = [strh[0], strh[1], strh[2], strh[3]];
@@ -1010,6 +1013,7 @@ fn audio_tag_name(tag: u16) -> String {
         0x00FF => "AAC".to_string(),
         0x2000 => "AC3".to_string(),
         0x2001 => "DTS".to_string(),
+        0xF1AC => "FLAC".to_string(),
         other => format!("0x{other:04X}"),
     }
 }
@@ -1425,6 +1429,22 @@ mod tests {
             children.extend_from_slice(s);
         }
         list(b"hdrl", &children)
+    }
+
+    #[test]
+    fn a_stream_header_may_lack_its_rectangle() {
+        let file = simple_avi_video(b"MJPG", &[b"one", b"two"]);
+        let at = file.windows(4).position(|name| name == b"strh").unwrap();
+        // What is left of the rectangle becomes a chunk to skip.
+        let mut short = file.clone();
+        short[at + 4..at + 8].copy_from_slice(&48u32.to_le_bytes());
+        short[at + 56..at + 64].copy_from_slice(b"JUNK\0\0\0\0");
+        let (movie, whole) = (Movie::open(&short).unwrap(), Movie::open(&file).unwrap());
+        assert_eq!(movie.samples.len(), 2);
+        assert_eq!((movie.tracks[0].length, movie.tracks[0].sample_size), (2, 0));
+        assert_eq!(movie.samples[1].data, whole.samples[1].data);
+        short[at + 4..at + 8].copy_from_slice(&47u32.to_le_bytes());
+        assert!(Movie::open(&short).is_err());
     }
 
     fn simple_avi_video(compression: &[u8; 4], frames: &[&[u8]]) -> Vec<u8> {

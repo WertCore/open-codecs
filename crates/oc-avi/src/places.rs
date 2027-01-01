@@ -12,6 +12,12 @@ pub struct Sound {
     pub format_tag: u16,
     pub sample_rate: u32,
     pub channels: u32,
+    pub codec: Codec,
+    /// See [`Track::codec_tag`].
+    pub codec_tag: String,
+    /// See [`Track::format`] and [`Track::extradata`].
+    pub format: Vec<u8>,
+    pub extradata: Vec<u8>,
     /// Offset and size of each chunk.
     pub places: Vec<(u64, u32)>,
     /// The file ends before one of its parts does.
@@ -153,6 +159,10 @@ impl<R: Read + Seek> Walk<'_, R> {
                 format_tag: track.inner_format_tag(),
                 sample_rate: track.sample_rate as u32,
                 channels: track.channels,
+                codec: track.codec,
+                codec_tag: track.codec_tag.clone(),
+                format: track.format.to_vec(),
+                extradata: track.extradata.to_vec(),
                 places: Vec::new(),
                 cut: false,
             });

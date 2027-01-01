@@ -157,11 +157,16 @@ else { $fail++; Write-Output ('FAIL m2ts-probe :: {0}' -f (First $out)) }
 # --- named rejections ---
 $rs204 = Join-Path $ts 'aac.rs204.ts'
 New-Ts204 $aac $rs204
-Expect-Fail 'reject-rs-204' @($aud, $rs204, (Join-Path $ts 'unused.f32'), '--raw') '204-byte packets (Reed-Solomon parity)'
+Expect-Fail 'reject-rs-204' @($probe, $rs204) '204-byte packets (Reed-Solomon parity)'
 $trunc = Join-Path $ts 'aac.truncated.ts'
 $bytes = [System.IO.File]::ReadAllBytes($aac)
 [System.IO.File]::WriteAllBytes($trunc, $bytes[0..($bytes.Length - 101)])
-Expect-Fail 'reject-truncated' @($aud, $trunc, (Join-Path $ts 'unused2.f32'), '--raw') 'truncated transport packet'
+Expect-Fail 'reject-truncated' @($probe, $trunc) 'truncated transport packet'
+# ocaudio plays both, and says that something is missing of the second.
+& $aud $rs204 (Join-Path $ts 'rs204.f32') --raw 2>$null
+if ($LASTEXITCODE -eq 0) { $pass++; Write-Output 'PASS rs-204-sound' } else { $fail++; Write-Output 'FAIL rs-204-sound' }
+& $aud $trunc (Join-Path $ts 'truncated.f32') --raw 2>$null
+if ($LASTEXITCODE -eq 3) { $pass++; Write-Output 'PASS truncated-sound' } else { $fail++; Write-Output 'FAIL truncated-sound' }
 $s302 = Join-Path $ts 's302m.ts'
 & $ff -hide_banner -loglevel error -y -f lavfi -i 'sine=frequency=440:sample_rate=48000' -t 0.5 -strict -2 -ac 2 -c:a s302m -f mpegts $s302 2>$null
 Expect-Fail 'reject-s302m-audio' @($aud, $s302, (Join-Path $ts 'unused3.f32'), '--raw') 'MPEG-TS has no audio track'

@@ -20,6 +20,9 @@ const PIDS: usize = 1 << 13;
 /// So many different sections are read of the tables.
 const MAX_SECTIONS: usize = 1024;
 
+/// The length of a PES packet has 16 bits, but may be missing.
+const MAX_PACKET: usize = 1 << 20;
+
 /// Transport packets that are read at once.
 const AT_ONCE: usize = 256;
 
@@ -256,6 +259,10 @@ struct Assembler {
     counter: Option<u8>,
     /// What the packets had that was not taken yet.
     payload: Vec<u8>,
+    /// Whether a PES packet started since the payload was taken.
+    begins: bool,
+    /// The error of a packet without a key for it.
+    scrambled: Option<Error>,
     is_damaged: bool,
 }
 
@@ -264,8 +271,11 @@ impl Assembler {
     fn take(&mut self, packet: &[u8]) {
         let view = match parse_packet(packet, 0) {
             Ok(view) => view,
-            Err(_) => {
+            Err(error) => {
                 self.is_damaged = true;
+                if matches!(error, Error::Scrambled(_)) {
+                    self.scrambled = Some(error);
+                }
                 return;
             }
         };
@@ -297,7 +307,7 @@ impl Assembler {
         if self.state == Pes::Header {
             let before = self.header.len();
             self.header.extend_from_slice(data);
-            let Some(&[0, 0, 1, id, high, low, _, _, more]) = self.header.get(..9) else {
+            let Some(&[0, 0, 1, id, high, low, flags, _, more]) = self.header.get(..9) else {
                 if self.header.len() >= 9 {
                     self.is_damaged = true;
                     self.state = Pes::Outside;
@@ -308,12 +318,19 @@ impl Assembler {
                 self.state = Pes::Outside;
                 return;
             }
+            if flags & 0x30 != 0 {
+                self.is_damaged = true;
+                self.scrambled = Some(Error::PesScrambled(view.pid));
+                self.state = Pes::Outside;
+                return;
+            }
             let length = 9 + usize::from(more);
             if self.header.len() < length {
                 return;
             }
             data = &data[length - before..];
             let size = usize::from(u16::from_be_bytes([high, low]));
+            self.begins = true;
             self.state = Pes::Payload((size > 0).then(|| (size + 6).saturating_sub(length)));
         }
         if let Pes::Payload(left) = &mut self.state {
@@ -371,6 +388,24 @@ impl<R: Read + Seek> ElementaryStream<R> {
         self.damage.clone()
     }
 
+    /// Puts the payload of the next PES packet, or what is left of this one, into
+    /// `packet`. False if there is none. One that never ends is given in parts.
+    pub fn next_packet(&mut self, packet: &mut Vec<u8>) -> io::Result<bool> {
+        packet.clear();
+        if self.taken == self.assembler.payload.len() {
+            self.fill()?;
+        }
+        loop {
+            packet.extend_from_slice(&self.assembler.payload[self.taken..]);
+            self.position += (self.assembler.payload.len() - self.taken) as u64;
+            self.fill()?;
+            let ended = self.assembler.payload.is_empty();
+            if ended || self.assembler.begins || packet.len() >= MAX_PACKET {
+                return Ok(!packet.is_empty());
+            }
+        }
+    }
+
     fn report(&self) {
         self.damage.store(true, Ordering::Relaxed);
     }
@@ -378,7 +413,7 @@ impl<R: Read + Seek> ElementaryStream<R> {
     /// Reads transport packets until one has something, or the file ends.
     fn fill(&mut self) -> io::Result<()> {
         self.assembler.payload.clear();
-        self.taken = 0;
+        (self.assembler.begins, self.taken) = (false, 0);
         let stride = self.framing.stride;
         while self.assembler.payload.is_empty() {
             if self.chunk.len() - self.used < stride {
@@ -392,7 +427,11 @@ impl<R: Read + Seek> ElementaryStream<R> {
                         self.report();
                     }
                     self.chunk.clear();
-                    return Ok(());
+                    return match self.assembler.scrambled.take() {
+                        // Nothing came out of it.
+                        Some(error) if self.position == 0 => Err(io::Error::other(error)),
+                        _ => Ok(()),
+                    };
                 }
                 continue;
             }
@@ -582,6 +621,20 @@ mod stream_tests {
     }
 
     #[test]
+    fn gives_pes_packets_one_by_one() {
+        let (file, want) = file();
+        let mut stream = ElementaryStream::new(Cursor::new(&file), PID).unwrap();
+        let mut packet = Vec::new();
+        for _ in 0..2 {
+            for part in [&want[..400], &want[400..]] {
+                assert!(stream.next_packet(&mut packet).unwrap() && packet == part);
+            }
+            assert!(!stream.next_packet(&mut packet).unwrap());
+            stream.rewind().unwrap();
+        }
+    }
+
+    #[test]
     fn goes_on_after_damage() {
         let (file, want) = file();
         // The second packet of the stream is lost, or has no sync byte, or the file
@@ -593,6 +646,12 @@ mod stream_tests {
         let mut no_sync = file.clone();
         no_sync[at] = 0;
         assert_eq!(read(&no_sync), (rest, true));
+        // Without a key there is nothing.
+        let mut scrambled = file.clone();
+        scrambled.chunks_mut(188).for_each(|packet| packet[3] |= 0x80);
+        let mut stream = ElementaryStream::new(Cursor::new(&scrambled), PID).unwrap();
+        let error = stream.read_to_end(&mut Vec::new()).unwrap_err();
+        assert!(error.to_string().contains("scrambled"), "{error}");
         let inserted = [&file[..at], &[0; 77], &file[at..]].concat();
         assert_eq!(read(&inserted), (want.clone(), true));
         let (cut, is_damaged) = read(&file[..file.len() - 200]);

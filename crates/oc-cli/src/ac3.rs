@@ -184,20 +184,27 @@ impl Ac3 {
         notes
     }
 
-    /// Decodes an access unit, or several.
-    pub fn decode(&mut self, unit: &[u8], out: &mut Vec<f32>) -> Result<usize, String> {
+    pub fn sample_rate(&self) -> u32 {
+        self.info.unit.header.sample_rate
+    }
+
+    /// Decodes an access unit, or several. At another sample rate the track goes on with
+    /// what the unit has.
+    pub fn decode(&mut self, unit: &[u8], out: &mut Vec<f32>) -> Result<(), String> {
         let before = out.len();
-        let sound = self.decoder.decode(unit, out).map_err(|e| e.to_string())?;
-        let rate = sound.sample_rate;
-        if rate != self.info.unit.header.sample_rate {
-            out.truncate(before);
-            self.decoder.reset();
-            return Err(format!("the stream changes to {rate} Hz"));
-        }
+        let text = |error: oc_ac3::Error| error.to_string();
+        let sound = self.decoder.decode(unit, out).map_err(text)?;
         let new = Description::of_programme(unit, self.options.programme);
+        if sound.sample_rate != self.sample_rate() {
+            out.truncate(before);
+            let mixed = self.mixed;
+            *self = Ac3::new(new.map_err(text)?, self.options);
+            self.mixed = mixed;
+            return self.decoder.decode(unit, out).map(|_| ()).map_err(text);
+        }
         if let (Downmix::Off, Ok(new)) = (self.options.downmix, new) {
             self.mixed += usize::from(new.speakers != self.info.unit.speakers);
         }
-        Ok(unit.len())
+        Ok(())
     }
 }

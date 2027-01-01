@@ -120,6 +120,11 @@ pub struct Frame<'a> {
 
 /// Skip an ID3v2 tag at the start of a buffer, if there is one.
 pub fn skip_id3v2(data: &[u8]) -> usize {
+    id3v2_length(data).min(data.len())
+}
+
+/// The bytes of an ID3v2 tag that starts here, which can be more than `data` has.
+pub fn id3v2_length(data: &[u8]) -> usize {
     if data.len() >= 10 && &data[0..3] == b"ID3" {
         // The size is four syncsafe bytes: seven bits each.
         let size = ((data[6] as usize & 0x7f) << 21)
@@ -127,29 +132,39 @@ pub fn skip_id3v2(data: &[u8]) -> usize {
             | ((data[8] as usize & 0x7f) << 7)
             | (data[9] as usize & 0x7f);
         let footer = if data[5] & 0x10 != 0 { 10 } else { 0 };
-        return (10 + size + footer).min(data.len());
+        return 10 + size + footer;
     }
     0
 }
 
-/// Where the audio ends: an ID3v1 tag, an APEv2 tag or an ID3v2 footer.
+/// Where the audio ends: before an ID3v1 and an APEv2 tag.
 pub fn audio_end(data: &[u8]) -> usize {
-    let mut end = data.len();
-    if end >= 128 && &data[end - 128..end - 125] == b"TAG" {
+    data.len().saturating_sub(tags_at_end(data))
+}
+
+/// The bytes at the end of a file that has the sizes of the tags there.
+pub const TAIL: usize = 128 + 32;
+
+/// The bytes of the tags at the end of a file, of which `tail` is the last part, with
+/// at least [`TAIL`] bytes if it has as many.
+pub fn tags_at_end(tail: &[u8]) -> usize {
+    let mut end = tail.len();
+    if end >= 128 && &tail[end - 128..end - 125] == b"TAG" {
         end -= 128;
     }
-    if end >= 32 && &data[end - 32..end - 24] == b"APETAGEX" {
-        // The footer's size field covers the items but not the footer itself.
-        let size = u32::from_le_bytes([
-            data[end - 32 + 12],
-            data[end - 32 + 13],
-            data[end - 32 + 14],
-            data[end - 32 + 15],
-        ]) as usize;
-        let start = (end - 32).saturating_sub(size);
-        end = start;
+    let mut tags = tail.len() - end;
+    if end >= 32 && &tail[end - 32..end - 24] == b"APETAGEX" {
+        let field = |at: usize| {
+            let bytes = &tail[end - 32 + at..][..4];
+            u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+        };
+        // The size has the items and this footer, but not a header of 32 bytes.
+        let has_header = field(20) >> 31 != 0;
+        tags = tags
+            .saturating_add(field(12) as usize)
+            .saturating_add(if has_header { 32 } else { 0 });
     }
-    end
+    tags
 }
 
 /// Find the next frame at or after `from`.
@@ -271,6 +286,9 @@ pub fn frames(data: &[u8]) -> Vec<Frame<'_>> {
     out
 }
 
+/// More than the longest code with its escape bits and signs.
+const OVERRUN: usize = 16;
+
 /// One decoder instance, holding the overlap and synthesis state between
 /// frames.  A stream can be fed frame by frame with [`Decoder::decode_frame`],
 /// or in one go with [`decode`].
@@ -321,22 +339,22 @@ impl Decoder {
         *self = Decoder::new();
     }
 
-    /// Decode one complete frame (header, side information and main data).
+    /// Decode one frame (header, side information and main data).
     ///
     /// The reservoir keeps earlier frames' main data, so frames must be fed in
-    /// stream order.  Returns interleaved samples.
+    /// stream order, damaged ones as well.  Returns interleaved samples.
     pub fn decode_frame(&mut self, frame: &[u8]) -> Result<Vec<f32>, Error> {
         let header = FrameHeader::parse(frame).ok_or(Error::NotAFrame)?;
-        if frame.len() < header.frame_len {
-            return Err(Error::Malformed("frame shorter than its header says"));
-        }
         if header.layer != header::Layer::Layer3 {
             if self.sample_rate == 0 {
                 self.sample_rate = header.sample_rate;
                 self.channels = header.channels;
             }
             let samples = layer12::decode_frame(&header, frame, &mut self.synthesis)
-                .map_err(Error::Malformed)?;
+                .map_err(|what| match what.contains("not supported") {
+                    true => Error::Unsupported(what),
+                    false => Error::Malformed(what),
+                })?;
             self.decoded_frames += 1;
             return Ok(samples);
         }
@@ -346,17 +364,26 @@ impl Decoder {
             .ok_or(Error::Malformed("side information runs past the frame"))?;
         let side = SideInfo::parse(&header, side_bytes)
             .ok_or(Error::Malformed("side information is truncated"))?;
-        let main = &frame[4 + crc + header.side_info_len..header.frame_len];
+        let end = header.frame_len.min(frame.len());
+        let main = &frame[4 + crc + header.side_info_len..end];
 
         let mut reservoir = std::mem::take(&mut self.reservoir);
-        let previous_len = reservoir.len();
-        reservoir.extend_from_slice(main);
         // The frame's main data begins `main_data_begin` bytes before the
         // data this frame contributes.
-        let skip = (side.main_data_begin as usize).min(previous_len);
-        let start = previous_len - skip;
-        let mut reader = BitReader::at(&reservoir, start * 8);
-        let samples = self.decode_granules(&header, &side, &mut reader);
+        let start = reservoir.len().checked_sub(side.main_data_begin as usize);
+        reservoir.extend_from_slice(main);
+        let whole = reservoir.len();
+        // The last code of a granule can be one that does not fit, which is found
+        // out by reading past the end.
+        reservoir.resize(whole + OVERRUN, 0);
+        let samples = match start {
+            Some(start) => {
+                let mut reader = BitReader::at(&reservoir, start * 8);
+                self.decode_granules(&header, &side, &mut reader, whole * 8)
+            }
+            None => Err(Error::Malformed("a frame before this one is missing")),
+        };
+        reservoir.truncate(whole);
 
         // Keep only what a later frame can still reference.
         if reservoir.len() > 4096 {
@@ -372,6 +399,7 @@ impl Decoder {
         header: &FrameHeader,
         side: &SideInfo,
         reader: &mut BitReader,
+        end: usize,
     ) -> Result<Vec<f32>, Error> {
         if self.sample_rate == 0 {
             self.sample_rate = header.sample_rate;
@@ -390,6 +418,9 @@ impl Decoder {
                 // A granule's part2_3_length covers the scalefactors first and
                 // the Huffman coded spectrum after them.
                 let limit = reader.bit_pos() + info.part2_3_length as usize;
+                if limit > end {
+                    return Err(Error::Malformed("main data is truncated"));
+                }
                 let intensity = channel == 1 && header.uses_intensity_stereo();
                 // scfsi only ever lets granule 1 reuse granule 0's groups;
                 // granule 0 always transmits all of them.
@@ -490,53 +521,18 @@ pub fn decode(data: &[u8]) -> Result<Pcm, Error> {
     decoder.sample_rate = header.sample_rate;
     decoder.channels = header.channels;
 
-    // Layers I and II have no bit reservoir and no side information: every
-    // frame is self contained, so decode them straight from their bytes.
-    if header.layer != header::Layer::Layer3 {
-        let mut samples = Vec::with_capacity(
-            found.len() * header.samples_per_frame * header.channels,
-        );
-        for frame in &found {
-            let bytes = &data[frame.offset..(frame.offset + frame.header.frame_len).min(data.len())];
-            match layer12::decode_frame(&frame.header, bytes, &mut decoder.synthesis) {
-                Ok(mut pcm) => samples.append(&mut pcm),
-                // An unsupported sub-feature is reported by name; a malformed
-                // frame is skipped, as the Layer III path does, so one bad
-                // frame does not lose the rest of the stream.
-                Err(what) if what.contains("not supported") => {
-                    return Err(Error::Unsupported(what))
-                }
-                Err(_) => continue,
-            }
-        }
-        return Ok(Pcm {
-            sample_rate: header.sample_rate,
-            channels: header.channels,
-            samples,
-            gapless: gapless_info,
-        });
-    }
-
-    // Concatenate every frame's main data once, then let each frame read from
-    // wherever its `main_data_begin` points.  This is what makes a granule
-    // whose data spills into the following frame decode correctly.
-    let mut reservoir = Vec::new();
-    let mut starts = Vec::with_capacity(found.len());
-    for frame in &found {
-        starts.push(reservoir.len());
-        reservoir.extend_from_slice(frame.main_data);
-    }
-
     let mut samples = Vec::with_capacity(
         found.len() * header.samples_per_frame * header.channels,
     );
-    for (index, frame) in found.iter().enumerate() {
-        let skip = (frame.side_info.main_data_begin as usize).min(starts[index]);
-        let mut reader = BitReader::at(&reservoir, (starts[index] - skip) * 8);
-        let decoded = decoder.decode_granules(&frame.header, &frame.side_info, &mut reader);
-        match decoded {
+    for frame in &found {
+        let end = (frame.offset + frame.header.frame_len).min(data.len());
+        match decoder.decode_frame(&data[frame.offset..end]) {
             Ok(mut pcm) => samples.append(&mut pcm),
-            Err(Error::Malformed(_)) => continue,
+            // What comes after a damaged frame stays where it was.
+            Err(Error::Malformed(_)) => {
+                let silence = frame.header.samples_per_frame * header.channels;
+                samples.resize(samples.len() + silence, 0.0);
+            }
             Err(error) => return Err(error),
         }
     }
@@ -592,6 +588,35 @@ mod tests {
         let mut data = vec![0u8; 200];
         data[200 - 128..200 - 125].copy_from_slice(b"TAG");
         assert_eq!(audio_end(&data), 72);
+    }
+
+    #[test]
+    fn ape_tags_end_the_audio_with_or_without_a_header() {
+        for (flags, length) in [(0u32, 52), (1 << 31, 84)] {
+            let mut data = vec![0u8; 300];
+            let footer = 300 - 128 - 32;
+            data[footer..footer + 8].copy_from_slice(b"APETAGEX");
+            data[footer + 12..footer + 16].copy_from_slice(&52u32.to_le_bytes());
+            data[footer + 20..footer + 24].copy_from_slice(&flags.to_le_bytes());
+            data[300 - 128..300 - 125].copy_from_slice(b"TAG");
+            assert_eq!(audio_end(&data), 300 - 128 - length);
+            // The end of the file is enough.
+            assert_eq!(tags_at_end(&data[300 - TAIL..]), 128 + length);
+        }
+    }
+
+    #[test]
+    fn a_frame_without_the_one_before_it_is_an_error_and_later_ones_are_not() {
+        // A frame of 417 bytes whose main data starts 100 bytes before it.
+        let mut frame = vec![0u8; 417];
+        frame[..4].copy_from_slice(&[0xff, 0xfb, 0x90, 0x64]);
+        (frame[4], frame[5]) = (100 >> 1, 0);
+        let mut decoder = Decoder::new();
+        let missing = Error::Malformed("a frame before this one is missing");
+        assert_eq!(decoder.decode_frame(&frame), Err(missing));
+        assert_eq!(decoder.decode_frame(&frame).map(|s| s.len()), Ok(2304));
+        // All of it is silence, but at its place.
+        assert_eq!(decode(&frame.repeat(3)).unwrap().frames(), 3 * 1152);
     }
 
     #[test]

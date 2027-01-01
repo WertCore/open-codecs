@@ -2,19 +2,29 @@
 //! DVDs have: AC-3 and DTS are private streams with a number of their own.
 
 use std::io::{self, BufReader, Read, Seek};
+use std::ops::RangeInclusive;
 
 use super::packets::{Form, Source};
 
 const PACK: u8 = 0xBA;
 const PRIVATE: u8 = 0xBD;
 const END: u8 = 0xB9;
+/// MPEG audio, by number.
+const AUDIO: RangeInclusive<u8> = 0xC0..=0xDF;
 
 /// The most packets of sound: each has a place in memory, whatever its size.
 const MAX_PLACES: usize = 1 << 24;
 
-/// The first sound that is AC-3 or DTS, in parts.
-pub struct Sound {
-    pub form: Form,
+/// What a stream has that can be decoded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sound {
+    Units(Form),
+    Mpeg,
+}
+
+/// The first sound, in parts.
+pub struct Found {
+    pub sound: Sound,
     pub places: Vec<(u64, u32)>,
     /// Whether something that is no packet was passed over, or the file ends in one.
     pub damaged: bool,
@@ -25,7 +35,7 @@ pub fn is_program_stream(head: &[u8]) -> bool {
 }
 
 /// Goes through the headers of all packets.
-pub fn find_sound(source: &mut Box<dyn Source>) -> io::Result<Option<Sound>> {
+pub fn find_sound(source: &mut Box<dyn Source>) -> io::Result<Option<Found>> {
     source.rewind()?;
     let mut source = BufReader::with_capacity(64 << 10, source);
     let (mut at, mut found, mut damaged) = (0, None, false);
@@ -64,7 +74,7 @@ pub fn find_sound(source: &mut Box<dyn Source>) -> io::Result<Option<Sound>> {
         let mut size = [0; 2];
         at += read_up_to(&mut source, &mut size)? as u64;
         let size = u64::from(u16::from_be_bytes(size));
-        if id != PRIVATE {
+        if id != PRIVATE && !AUDIO.contains(&id) {
             skip(&mut source, &mut at, size)?;
             continue;
         }
@@ -74,43 +84,53 @@ pub fn find_sound(source: &mut Box<dyn Source>) -> io::Result<Option<Sound>> {
         at += head.len() as u64;
         let missing = size - head.len() as u64;
         skip(&mut source, &mut at, missing)?;
-        // The number, how many units start here, and where the first one does.
-        let Some(payload) = payload_start(&head).filter(|start| start + 4 <= head.len()) else {
+        let Some(mut payload) = payload_start(&head).filter(|&start| start < head.len()) else {
             continue;
         };
-        let number = head[payload];
-        let form = match number {
-            0x80..=0x87 | 0xC0..=0xCF => Form::Ac3,
-            0x88..=0x8F => Form::Dts,
-            _ => continue,
+        let (number, sound) = if id == PRIVATE {
+            // The number, how many units start here, and where the first one does.
+            let number = head[payload];
+            payload += 4;
+            let form = match number {
+                0x80..=0x87 | 0xC0..=0xCF => Form::Ac3,
+                0x88..=0x8F => Form::Dts,
+                _ => continue,
+            };
+            (u16::from(number), Sound::Units(form))
+        } else {
+            (u16::from(id) << 8, Sound::Mpeg)
         };
-        let (first, sound) = found.get_or_insert((
+        if payload as u64 >= size {
+            continue;
+        }
+        let (first, found) = found.get_or_insert((
             number,
-            Sound {
-                form,
+            Found {
+                sound,
                 places: Vec::new(),
                 damaged: false,
             },
         ));
         if *first == number {
-            if sound.places.len() == MAX_PLACES {
+            if found.places.len() == MAX_PLACES {
                 damaged = true;
                 break;
             }
-            let payload = payload as u64 + 4;
-            sound.places.push((from + payload, (size - payload) as u32));
+            let payload = payload as u64;
+            found.places.push((from + payload, (size - payload) as u32));
         }
     }
     let length = source.get_mut().seek(io::SeekFrom::End(0))?;
-    Ok(found.map(|(_, mut sound)| {
+    Ok(found.map(|(_, mut found)| {
         // The last packet can go on after the end.
-        for place in &mut sound.places {
+        for place in &mut found.places {
             let left = length.saturating_sub(place.0);
             damaged |= left < u64::from(place.1);
             place.1 = left.min(place.1.into()) as u32;
         }
-        sound.damaged = damaged;
-        sound
+        found.places.retain(|place| place.1 > 0);
+        found.damaged = damaged;
+        found
     }))
 }
 
@@ -174,7 +194,7 @@ mod tests {
         pack
     }
 
-    fn find(file: &[u8]) -> Option<(Form, Vec<u8>, bool)> {
+    fn find(file: &[u8]) -> Option<(Sound, Vec<u8>, bool)> {
         let mut source: Box<dyn Source> = Box::new(Cursor::new(file.to_vec()));
         let sound = find_sound(&mut source).unwrap()?;
         let parts = sound
@@ -182,11 +202,13 @@ mod tests {
             .iter()
             .map(|&(at, size)| &file[at as usize..][..size as usize]);
         Some((
-            sound.form,
+            sound.sound,
             parts.collect::<Vec<_>>().concat(),
             sound.damaged,
         ))
     }
+
+    const AC3: Sound = Sound::Units(Form::Ac3);
 
     #[test]
     fn joins_the_packets_of_one_number() {
@@ -199,23 +221,28 @@ mod tests {
             assert!(is_program_stream(&file));
             assert_eq!(
                 find(&file),
-                Some((Form::Ac3, b"some sound".to_vec(), false))
+                Some((AC3, b"some sound".to_vec(), false))
             );
             let damaged = [&file[..], &[1; 9], &pack(mpeg1, 0x81, b"s")].concat();
             assert_eq!(
                 find(&damaged),
-                Some((Form::Ac3, b"some sounds".to_vec(), true))
+                Some((AC3, b"some sounds".to_vec(), true))
             );
         }
         let dts = pack(false, 0x89, b"abc");
-        assert_eq!(find(&dts), Some((Form::Dts, b"abc".to_vec(), false)));
+        assert_eq!(find(&dts), Some((Sound::Units(Form::Dts), b"abc".to_vec(), false)));
         assert_eq!(
             find(&dts[..dts.len() - 1]),
-            Some((Form::Dts, b"ab".to_vec(), true))
+            Some((Sound::Units(Form::Dts), b"ab".to_vec(), true))
         );
         for length in 0..dts.len() {
             find(&dts[..length]);
         }
         assert_eq!(find(&pack(false, 0xa0, b"samples")), None);
+        // MPEG audio has no number in front.
+        let head = [0, 0, 1, PACK, 0x44, 0, 4, 0, 4, 1, 1, 1, 1, 0xf8];
+        let packet = |id: u8| [&[0, 0, 1, id, 0, 6, 0x80, 0, 0][..], b"mp2"].concat();
+        let file = [&head[..], &packet(0xc1), &dts, &packet(0xc0), &packet(0xc1)].concat();
+        assert_eq!(find(&file), Some((Sound::Mpeg, b"mp2mp2".to_vec(), false)));
     }
 }

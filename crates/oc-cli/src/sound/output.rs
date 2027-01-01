@@ -14,16 +14,43 @@ pub struct Format {
     pub mask: u32,
 }
 
+impl Format {
+    /// Whether the samples can be in the same file. Other speakers are no reason for
+    /// another.
+    pub fn is_same(&self, other: &Format) -> bool {
+        let of = |f: &Format| (f.channels, f.sample_rate, f.bits);
+        of(self) == of(other)
+    }
+}
+
 /// What the header says of the length where it cannot be corrected at the end.
 const ENDLESS: u64 = 0xFFFF_0000;
 
 /// Bytes for one write. With few at a time most of the time goes into the writing.
 const BUFFER: usize = 256 << 10;
 
+/// The most files for one input. A small one can change its format very often.
+const MOST_PARTS: u32 = 100;
+
+/// The name of the `number`th file of what does not fit into one: `a.part2.wav`.
+pub fn part_path(path: &Path, number: u32) -> PathBuf {
+    let mut name = path.file_stem().unwrap_or_default().to_os_string();
+    name.push(format!(".part{number}"));
+    if let Some(extension) = path.extension() {
+        name.push(".");
+        name.push(extension);
+    }
+    path.with_file_name(name)
+}
+
 /// Writes a file that is opened for the first samples, so that one which was there
 /// stays if there are none.
 pub struct Writer {
+    /// Of the file that is written now, or next.
     path: PathBuf,
+    first: PathBuf,
+    /// The files so far.
+    parts: u32,
     format: Format,
     raw: bool,
     /// Bytes of samples so far.
@@ -39,6 +66,8 @@ impl Writer {
     pub fn new(path: &Path, format: Format, raw: bool) -> Writer {
         Writer {
             path: path.to_path_buf(),
+            first: path.to_path_buf(),
+            parts: 0,
             format,
             raw,
             written: 0,
@@ -143,7 +172,8 @@ impl Writer {
 
     fn file(&mut self) -> io::Result<&mut BufWriter<File>> {
         if self.file.is_none() {
-            let mut file = File::create(&self.path)?;
+            let mut file = self.create()?;
+            self.parts += 1;
             self.can_seek = file.stream_position().is_ok();
             let length = if self.can_seek { 0 } else { ENDLESS };
             let mut file = BufWriter::with_capacity(BUFFER, file);
@@ -155,13 +185,62 @@ impl Writer {
             .ok_or_else(|| io::ErrorKind::NotFound.into())
     }
 
+    /// The first file is the one that was asked for. The names of others are only
+    /// made from it, so what has one of them already must stay as it is.
+    fn create(&self) -> io::Result<File> {
+        if self.parts == 0 {
+            return File::create(&self.path);
+        }
+        if self.parts >= MOST_PARTS {
+            let last = part_path(&self.first, MOST_PARTS);
+            return Err(io::Error::other(format!(
+                "the format changes too often for more than {MOST_PARTS} files; \
+                 those up to {} have the sound before that",
+                last.display()
+            )));
+        }
+        let created = File::options().write(true).create_new(true).open(&self.path);
+        created.map_err(|error| match error.kind() {
+            io::ErrorKind::AlreadyExists => {
+                let advice = "exists already and is not overwritten: remove or rename it, \
+                              or choose another name for the output";
+                io::Error::new(error.kind(), advice)
+            }
+            _ => error,
+        })
+    }
+
     /// Whether there is a file, or a part of one.
     pub fn has_begun(&self) -> bool {
-        self.file.is_some()
+        self.parts > 0
+    }
+
+    /// Goes on with samples of this format. If it is another one, which a WAVE file
+    /// cannot have, they go to a file of their own, unless there were none before.
+    pub fn next_part(&mut self, format: Format) -> Result<(), String> {
+        // The header says the speakers only for integers.
+        let header = |f: Format| (f.channels, f.sample_rate, f.bits, f.bits.map(|_| f.mask));
+        if self.file.is_some() && header(format) != header(self.format) {
+            self.finish()?;
+            self.file = None;
+            self.written = 0;
+            self.path = part_path(&self.first, self.parts + 1);
+        }
+        self.format = format;
+        Ok(())
+    }
+
+    /// How many files there are. One counts from its first samples on.
+    pub fn parts(&self) -> u32 {
+        self.parts
     }
 
     /// Corrects the header, and makes a file if there were no samples.
     pub fn finish(&mut self) -> Result<(), String> {
+        if self.parts > 0 && self.file.is_none() {
+            // Nothing came after the last change of the format.
+            return Ok(());
+        }
         let header = self.header(self.written)?;
         let odd = !self.raw && self.written % 2 != 0;
         let result = self.file().and_then(|file| {
@@ -177,5 +256,99 @@ impl Writer {
             _ => Ok(()),
         });
         result.map_err(|error| self.failed(error))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn format(channels: u16, bits: u32) -> Format {
+        Format {
+            channels,
+            sample_rate: 8000,
+            bits: Some(bits),
+            mask: 0,
+        }
+    }
+
+    fn path(name: &str) -> PathBuf {
+        let name = format!("oc_parts_{}_{name}.a.wav", std::process::id());
+        std::env::temp_dir().join(name)
+    }
+
+    #[test]
+    fn another_format_is_another_file() {
+        let path = path("format");
+        let mut writer = Writer::new(&path, format(1, 16), false);
+        // Nothing was written yet.
+        writer.next_part(format(2, 16)).unwrap();
+        writer.integers(&[1, 2, 3, 4]).unwrap();
+        // The same one goes on.
+        writer.next_part(format(2, 16)).unwrap();
+        writer.integers(&[5, 6]).unwrap();
+        writer.next_part(format(1, 24)).unwrap();
+        writer.integers(&[7]).unwrap();
+        // One without samples is no file.
+        writer.next_part(format(2, 24)).unwrap();
+        assert_eq!(writer.parts(), 2);
+        writer.finish().unwrap();
+        assert_eq!(writer.parts(), 2);
+        let second = part_path(&path, 2);
+        assert!(second.to_string_lossy().ends_with(".a.part2.wav"));
+        assert!(!part_path(&path, 3).exists());
+        for (path, channels, length) in [(path, 2, 12), (second, 1, 3)] {
+            let index = oc_wav::Index::open(&mut File::open(&path).unwrap()).unwrap();
+            assert_eq!((index.channels, index.data.1), (channels, length));
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn there_are_not_any_number_of_files() {
+        let path = path("many");
+        let mut writer = Writer::new(&path, format(1, 16), false);
+        for part in 1..=MOST_PARTS {
+            writer.integers(&[1, 2]).unwrap();
+            writer.next_part(format(1 + (part % 2) as u16, 16)).unwrap();
+        }
+        let error = writer.integers(&[1, 2]).unwrap_err();
+        assert!(error.contains("more than 100 files"), "{error}");
+        assert!(error.contains(".part100.wav have"), "{error}");
+        assert_eq!(writer.parts(), MOST_PARTS);
+        std::fs::remove_file(&path).unwrap();
+        for part in 2..=MOST_PARTS {
+            std::fs::remove_file(part_path(&path, part)).unwrap();
+        }
+        assert!(!part_path(&path, MOST_PARTS + 1).exists());
+    }
+
+    #[test]
+    fn a_later_part_overwrites_nothing() {
+        let path = path("exists");
+        let (input, second) = (path.with_extension("ogg"), part_path(&path, 2));
+        std::fs::write(&input, b"input").unwrap();
+        let try_to_write = || {
+            let mut writer = Writer::new(&path, format(1, 16), false);
+            writer.integers(&[1]).unwrap();
+            writer.next_part(format(2, 16)).unwrap();
+            let error = writer.integers(&[2, 3]).unwrap_err();
+            assert!(error.contains(".part2.wav: exists already"), "{error}");
+            // What came before is a whole file.
+            assert_eq!(std::fs::read(&path).unwrap().len(), 46);
+        };
+        std::fs::write(&second, b"other").unwrap();
+        try_to_write();
+        assert_eq!(std::fs::read(&second).unwrap(), b"other");
+        std::fs::remove_file(&second).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&input, &second).unwrap();
+            try_to_write();
+            assert_eq!(std::fs::read(&input).unwrap(), b"input");
+            std::fs::remove_file(&second).unwrap();
+        }
+        std::fs::remove_file(&input).unwrap();
+        std::fs::remove_file(&path).unwrap();
     }
 }

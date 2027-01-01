@@ -274,9 +274,6 @@ fn a_change_of_channels_is_mixed_for_those_of_the_track() {
     let tail = &found.samples[4 * 1536 * 6..];
     assert!(tail.chunks(6).all(|frame| frame[2..] == [0.0; 4]));
     assert!(tail.iter().any(|&sample| sample != 0.0));
-    // A WAVE file has one rate.
-    let found = decode("rate", &[COUPLING, QUARTER_RATE].concat()).unwrap();
-    assert_eq!((found.played.damaged, found.played.frames), (3, 7 * 1536));
 }
 
 #[test]
@@ -330,4 +327,23 @@ fn the_silence_of_damage_is_as_long_as_a_unit() {
     let too_long = COUPLING.repeat(20);
     let error = decode("too_long", &matroska_of("A_AC3", &[&too_long[..]]));
     assert!(error.err().unwrap().contains("more than a second"));
+}
+
+#[test]
+fn another_sample_rate_is_another_file() {
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("ac3_rates.wav");
+    let second = sound::part_path(&path, 2);
+    let _ = std::fs::remove_file(&second);
+    let file = [COUPLING, QUARTER_RATE, QUARTER_RATE].concat();
+    let played = open(&file, Options::default()).unwrap().write(&path, false);
+    let played = played.unwrap();
+    assert!(played.is_whole());
+    assert_eq!((played.frames, played.parts), (10 * 1536, 2));
+    for (path, rate, channels, frames) in [(&path, 48000, 6, 4), (&second, 12000, 1, 6)] {
+        let mut file = std::fs::File::open(path).unwrap();
+        let index = oc_wav::Index::open(&mut file).unwrap();
+        assert_eq!((index.sample_rate, index.channels), (rate, channels));
+        assert_eq!(index.data.1, frames * 1536 * 2 * u64::from(channels));
+        std::fs::remove_file(path).unwrap();
+    }
 }

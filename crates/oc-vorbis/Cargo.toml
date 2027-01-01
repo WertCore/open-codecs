@@ -11,3 +11,4 @@ name = "oc_vorbis"
 path = "src/lib.rs"
 
 [dependencies]
+oc-ogg = { path = "../oc-ogg" }
