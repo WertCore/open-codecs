@@ -10,10 +10,10 @@
 
 use std::env;
 use std::fs;
-use std::io::Write;
 use std::process::ExitCode;
 
-use oc_media::{Codec, Frame};
+use oc_cli::output::Output;
+use oc_media::Codec;
 
 fn usage() -> ExitCode {
     eprintln!(
@@ -56,12 +56,16 @@ fn main() -> ExitCode {
     // Named directly: the registry would link every other codec too.
     let codec = &oc_codecs::av1::AV1;
     let mut decoder = codec.create();
-    let mut frames: Vec<Frame> = Vec::new();
+    let mut output = Output::new(Some(args[1].clone()), limit);
 
     macro_rules! feed {
         ($unit:expr) => {
             match decoder.decode($unit) {
-                Ok(Some(frame)) => frames.push(frame),
+                Ok(Some(frame)) => {
+                    if let Err(error) = output.write(&frame) {
+                        return fail(error);
+                    }
+                }
                 Ok(None) => {}
                 Err(error) => return fail(error),
             }
@@ -105,7 +109,7 @@ fn main() -> ExitCode {
             .enumerate()
             .filter(|(_, s)| s.track == tix && !s.discardable)
         {
-            if frames.len() >= limit {
+            if output.full() {
                 break;
             }
             let units = match codec.split(sample.data, config.length_size) {
@@ -114,7 +118,7 @@ fn main() -> ExitCode {
             };
             for unit in units {
                 feed!(unit);
-                if frames.len() >= limit {
+                if output.full() {
                     break;
                 }
             }
@@ -152,7 +156,7 @@ fn main() -> ExitCode {
             .enumerate()
             .filter(|(_, s)| s.track == tix)
         {
-            if frames.len() >= limit {
+            if output.full() {
                 break;
             }
             let units = match codec.split(sample.data, config.length_size) {
@@ -161,7 +165,7 @@ fn main() -> ExitCode {
             };
             for unit in units {
                 feed!(unit);
-                if frames.len() >= limit {
+                if output.full() {
                     break;
                 }
             }
@@ -183,7 +187,7 @@ fn main() -> ExitCode {
             None => return fail("video track missing from track list"),
         };
         for (idx, sample) in movie.track_samples(tix).enumerate() {
-            if frames.len() >= limit {
+            if output.full() {
                 break;
             }
             let units = match codec.split(&sample.data, 0) {
@@ -192,7 +196,7 @@ fn main() -> ExitCode {
             };
             for unit in units {
                 feed!(unit);
-                if frames.len() >= limit {
+                if output.full() {
                     break;
                 }
             }
@@ -228,7 +232,7 @@ fn main() -> ExitCode {
             Err(error) => return fail(format!("{}: {error}", args[0])),
         };
         for (idx, &(offset, size)) in track.sample_table().iter().enumerate() {
-            if frames.len() >= limit {
+            if output.full() {
                 break;
             }
             let sample = match oc_mp4::read_at(&mut file, offset, size as usize) {
@@ -241,7 +245,7 @@ fn main() -> ExitCode {
             };
             for unit in units {
                 feed!(unit);
-                if frames.len() >= limit {
+                if output.full() {
                     break;
                 }
             }
@@ -253,36 +257,34 @@ fn main() -> ExitCode {
         };
         for unit in units {
             feed!(unit);
-            if frames.len() >= limit {
+            if output.full() {
                 break;
             }
         }
     }
     for frame in decoder.flush() {
-        match frame {
-            Ok(frame) => frames.push(frame),
+        if output.full() {
+            break;
+        }
+        match frame.and_then(|frame| output.write(&frame)) {
+            Ok(()) => {}
             Err(error) => return fail(error),
         }
     }
-    frames.truncate(limit);
-
-    let mut out: Vec<u8> = Vec::new();
-    for frame in &frames {
-        frame.write_planar(&mut out);
+    // Also if there was no frame.
+    if let Err(error) = output.open() {
+        return fail(error);
     }
 
-    if let Err(error) = fs::write(&args[1], &out).and_then(|_| std::io::stdout().flush()) {
-        return fail(format!("{}: {error}", args[1]));
-    }
-    match frames.first() {
+    match output.first() {
         Some(first) => eprintln!(
             "{}: {} frame(s) {}x{} {}-bit, {} samples -> {}",
             args[0],
-            frames.len(),
-            first.info.width,
-            first.info.height,
-            first.info.bit_depth,
-            out.len(),
+            output.frames(),
+            first.width,
+            first.height,
+            first.bit_depth,
+            output.bytes(),
             args[1]
         ),
         None => eprintln!("{}: no frames decoded", args[0]),
