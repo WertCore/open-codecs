@@ -875,7 +875,7 @@ impl<'a, T: Pixel> Worker<'a, T> {
             cost += coded.cost;
             trial.tu[at..at + cells].fill(log2 as u16);
             trial.tu[at] |= coded.any as u16 * TU_CODED[0] | coded.skip as u16 * TU_SKIP[0];
-            let go_on = if f.stress { self.random.below(2) == 0 } else { f.tools.split_intra && coded.any };
+            let go_on = if f.stress { self.random.below(2) == 0 } else { (f.tools.split_intra || f.rules.intra_only) && coded.any };
             if !split || !go_on {
                 self.near.fill(px, py, n, n, Cell { flags: CODED | INTRA, mode, ..Cell::default() });
                 return cost;
