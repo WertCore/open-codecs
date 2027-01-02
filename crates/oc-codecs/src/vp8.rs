@@ -19,6 +19,7 @@ pub static VP8: Vp8 = Vp8;
 static INFO: CodecInfo = CodecInfo {
     id: "vp8",
     name: "OC VP8 Decoder",
+    format: "VP8",
     uid: [
         0x7e, 0x41, 0x9c, 0x28, 0x53, 0xb6, 0x4d, 0x03, 0x8f, 0xd2, 0x17, 0x6a, 0xc4, 0x05,
         0x92, 0x3b,
@@ -26,6 +27,7 @@ static INFO: CodecInfo = CodecInfo {
     fourccs: &[fourcc(b"VP80"), fourcc(b"vp08")],
     extensions: &[".vp8", ".ivf"],
     preferred: true,
+    limits: "",
 };
 
 pub struct Vp8;

@@ -10,12 +10,14 @@ pub mod media;
 pub mod transform;
 
 use std::ffi::c_void;
+use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use windows::core::{implement, Error, IUnknown, Interface, Result, GUID, HRESULT, PCWSTR};
 use windows::Win32::Foundation::{
     BOOL, CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, ERROR_FILE_NOT_FOUND,
-    ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, E_FAIL, E_NOINTERFACE, E_POINTER, HMODULE, S_FALSE, S_OK,
+    ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, E_FAIL, E_INVALIDARG, E_NOINTERFACE, E_POINTER, HMODULE,
+    S_FALSE, S_OK,
 };
 use windows::Win32::Media::MediaFoundation::{
     IMFAttributes, IMFTransform, MFMediaType_Video, MFTRegister, MFTUnregister, MFVideoFormat_NV12,
@@ -186,7 +188,11 @@ pub extern "system" fn DllCanUnloadNow() -> HRESULT {
 
 #[no_mangle]
 pub extern "system" fn DllRegisterServer() -> HRESULT {
-    match std::panic::catch_unwind(|| unsafe { register() }) {
+    register_dll(oc_codecs::all())
+}
+
+fn register_dll(codecs: &[&'static dyn Codec]) -> HRESULT {
+    match std::panic::catch_unwind(AssertUnwindSafe(|| unsafe { register(codecs) })) {
         Ok(Ok(())) => S_OK,
         Ok(Err(error)) => {
             log_line(&format!("register failed: {error:?}"));
@@ -206,6 +212,35 @@ pub extern "system" fn DllUnregisterServer() -> HRESULT {
         }
         Err(_) => E_FAIL,
     }
+}
+
+/// `regsvr32 /n /i:hevc,av1` registers these codecs and no others: ones that
+/// were registered before and are not in the list are removed. Without a list,
+/// or with `all`, every codec is registered. `/u` removes all of them.
+///
+/// # Safety
+/// `command_line` must be null or point to a string that ends with a zero.
+#[no_mangle]
+pub unsafe extern "system" fn DllInstall(install: BOOL, command_line: PCWSTR) -> HRESULT {
+    if !install.as_bool() {
+        return DllUnregisterServer();
+    }
+    let list = if command_line.is_null() {
+        String::new()
+    } else {
+        String::from_utf16_lossy(command_line.as_wide())
+    };
+    let list = if list.trim().is_empty() { "all" } else { list.as_str() };
+    let codecs = match oc_codecs::select(list) {
+        Ok(codecs) => codecs,
+        Err(error) => {
+            log_line(&format!("install: {error}"));
+            return E_INVALIDARG;
+        }
+    };
+    // Those that were not registered cannot be removed, which is no failure.
+    let _ = DllUnregisterServer();
+    register_dll(&codecs)
 }
 
 fn to_wide(text: &str) -> Vec<u16> {
@@ -506,13 +541,13 @@ unsafe fn delete_class_keys(clsid_key: &str) {
     let _ = RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(user_key.as_ptr()));
 }
 
-unsafe fn register() -> Result<()> {
+unsafe fn register(codecs: &[&'static dyn Codec]) -> Result<()> {
     let module = module_path();
     if module.is_empty() {
         return Err(Error::from(E_FAIL));
     }
     let mut failure = None;
-    for codec in oc_codecs::all() {
+    for codec in codecs {
         if let Err(error) = register_codec(*codec, &module) {
             log_line(&format!("register {} failed: {error:?}", codec.info().id));
             if failure.is_none() {

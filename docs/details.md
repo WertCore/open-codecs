@@ -263,8 +263,8 @@ crates/oc-cli    ocdecode, ocprobe, ocpsdump, ocbitdump, ocyuvdiff, ocplay,
                  ocheic (HEIC to PNG/PPM), ocmp3decode, ocvorbisdecode (Ogg Vorbis),
                  ocmjpegdecode (JPEG stills, MJPEG streams, AVI/MKV/MP4)
 tests/           regression suite and clip generators (PowerShell)
-install.ps1 per-user install; registers every codec the registry reports
-uninstall.ps1    removes every registry key and file the install created
+installers/windows  installer for the codecs (oc-setup), ocpackage, which builds
+                 it, and install.ps1 and uninstall.ps1 for work on the codecs
 ```
 
 ## Speed of the AV1 decoder
@@ -362,7 +362,7 @@ crates/oc-media the contract: Frame, Plane, Config, Codec, Decoder
 crates/oc-codecs adapters implementing oc-media::Codec, and ALL
 crates/oc-mft Media Foundation transform: same registry, IMFTransform
 crates/oc-dshow DirectShow integration: walks oc_codecs::all()
-install.ps1 shell registration: walks `occodecs --json`
+installers/windows installs the codecs; its install.ps1 walks `occodecs --json`
 ```
 
 Dependencies point one way: shared crates, then codecs, then containers and
@@ -435,6 +435,56 @@ uid and its input subtypes from the FOURCC list, and `install.ps1` creates the
 shell associations from the extension list, so neither the filter nor the
 installer needs editing for a new codec.
 
+## Installing the codecs on Windows
+
+`open-codecs-<version>-setup.exe` makes the decoders available to the players
+that are there: Windows Media Player, the new Media Player and whatever else
+uses Media Foundation or DirectShow. It installs no player and takes over no
+file type. All codecs are chosen to begin with; *Only these codecs* lets you
+pick. Start it again, or use *Modify* in **Settings > Apps > Installed apps**,
+to change the choice, and *Uninstall* there to remove everything.
+
+```
+open-codecs-setup.exe --quiet                    # all codecs, no window
+open-codecs-setup.exe --quiet --codecs hevc,av1  # these, and no others
+open-codecs-setup.exe --list
+open-codecs-setup.exe --uninstall --quiet
+```
+
+It is for the whole computer and needs an administrator, because Media
+Foundation looks for decoders nowhere else. The DLLs go to
+`%ProgramFiles%\open-codecs`, once for 64-bit and once for 32-bit players:
+neither kind can load the DLLs of the other. They need no Visual C++ runtime.
+A DLL that a player has loaded is moved out of the way, and deleted when
+Windows starts the next time.
+
+`cargo run --release -p oc-setup --bin ocpackage` builds it, into
+`target\installer`. That takes the Rust targets `x86_64-pc-windows-msvc` and
+`i686-pc-windows-msvc`; with `--abi gnullvm` and the linkers of llvm-mingw it
+also works on another system. `--sign PROGRAM` runs a program of yours on each
+DLL and on the setup.
+
+What to know:
+
+* The setup is not signed, so Windows warns about it when it is downloaded.
+* The H.264 decoder does not do interlaced, 10-bit or 4:2:2 video, and the
+  H.266 one only intra pictures. Both are registered below the decoders of
+  Windows, so that these keep playing what they can.
+* 32-bit players get the decoders without SIMD, which is written for 64 bits
+  only. For 1080p on one thread, H.264 is about eight times and HEVC almost
+  three times slower than in a 64-bit player.
+* A player still needs something that reads the file. Windows does MP4 and
+  Matroska.
+* Windows on ARM is not supported yet.
+* `installers\windows\install.ps1` below is for work on the codecs. It registers the same
+  classes, so use one or the other.
+
+The registration of a choice is in the DLLs: `regsvr32 /n /i:hevc,av1
+oc_mft.dll` registers these codecs and removes the others.
+`installers/windows/tests/players.rs` looks for the codecs as a player does and
+compares the result with the choice. All this was tested in Wine, not yet on
+Windows itself.
+
 ## Native playback, no conversion
 
 `ocplay` is a real player: it parses the MP4, hands the HEVC samples to our
@@ -460,10 +510,10 @@ Default apps** and in the Explorer *Open with* menu. It then runs
 and writes the DirectShow class ids.
 
 ```
-powershell -ExecutionPolicy Bypass -File install.ps1
-powershell -ExecutionPolicy Bypass -File install.ps1 -MediaFoundation # also install the MF transform
-powershell -ExecutionPolicy Bypass -File install.ps1 -OpenDefaultApps   # jump to Settings
-powershell -ExecutionPolicy Bypass -File uninstall.ps1
+powershell -ExecutionPolicy Bypass -File installers\windows\install.ps1
+powershell -ExecutionPolicy Bypass -File installers\windows\install.ps1 -MediaFoundation # also install the MF transform
+powershell -ExecutionPolicy Bypass -File installers\windows\install.ps1 -OpenDefaultApps   # jump to Settings
+powershell -ExecutionPolicy Bypass -File installers\windows\uninstall.ps1
 ```
 
 One honest caveat: since Windows 10, a file's default handler lives in
@@ -518,7 +568,7 @@ Media Foundation enumerates video decoders from
 `HKCU` are not enumerated, so registration needs an administrator:
 
 ```
-powershell -ExecutionPolicy Bypass -File install.ps1 -MediaFoundation # self-elevates
+powershell -ExecutionPolicy Bypass -File installers\windows\install.ps1 -MediaFoundation # self-elevates
 regsvr32 /s "%ProgramFiles%\open-codecs\bin\oc_mft.dll" # or manually, elevated
 regsvr32 /s /u "%ProgramFiles%\open-codecs\bin\oc_mft.dll"
 ```

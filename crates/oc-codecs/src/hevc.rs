@@ -18,6 +18,7 @@ pub static HEVC: Hevc = Hevc;
 static INFO: CodecInfo = CodecInfo {
     id: "hevc",
     name: "OC HEVC Decoder",
+    format: "H.265 (HEVC)",
     uid: [
         0x7a, 0x1c, 0x5d, 0x0e, 0x9b, 0x2f, 0x4a, 0x63, 0xb1, 0xe8, 0x4f, 0x0d, 0x3c, 0x6a, 0x9b,
         0x21,
@@ -39,6 +40,7 @@ static INFO: CodecInfo = CodecInfo {
     ],
     extensions: &[".hevc", ".h265", ".265"],
     preferred: true,
+    limits: "",
 };
 
 pub struct Hevc;

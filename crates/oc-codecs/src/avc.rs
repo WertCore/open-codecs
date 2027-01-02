@@ -16,6 +16,7 @@ pub static AVC: Avc = Avc;
 static INFO: CodecInfo = CodecInfo {
     id: "avc",
     name: "OC AVC Decoder",
+    format: "H.264 (AVC)",
     uid: [
         0x4f, 0x43, 0x41, 0x56, 0x43, 0x44, 0x45, 0x43, 0x31, 0x2d, 0x43, 0x4f, 0x44, 0x45, 0x43, 0x21,
     ],
@@ -31,6 +32,7 @@ static INFO: CodecInfo = CodecInfo {
     // bit depth are rejected): registering it as preferred would take
     // H.264 playback away from a decoder that handles every stream.
     preferred: false,
+    limits: "progressive 8-bit 4:2:0 video only",
 };
 
 pub struct Avc;

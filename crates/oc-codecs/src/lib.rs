@@ -80,6 +80,20 @@ pub fn find(id: &str) -> Option<&'static dyn Codec> {
     ALL.iter().copied().find(|codec| codec.info().id == id)
 }
 
+/// The codecs named in a comma separated list of ids, such as `"hevc,av1"`, in
+/// registration order. `"all"` stands for every codec.
+pub fn select(list: &str) -> Result<Vec<&'static dyn Codec>, String> {
+    let ids: Vec<&str> = list.split(',').map(str::trim).filter(|id| !id.is_empty()).collect();
+    if ids.is_empty() {
+        return Err("no codec named".to_string());
+    }
+    if let Some(id) = ids.iter().find(|&&id| id != "all" && find(id).is_none()) {
+        return Err(format!("unknown codec {id}"));
+    }
+    let chosen = |id| ids.contains(&"all") || ids.contains(&id);
+    Ok(ALL.iter().copied().filter(|codec| chosen(codec.info().id)).collect())
+}
+
 /// The codec that owns a compressed media subtype FOURCC.
 pub fn find_by_fourcc(fourcc: u32) -> Option<&'static dyn Codec> {
     ALL.iter()
@@ -168,6 +182,28 @@ mod tests {
             ids.push(info.id);
             uids.push(info.uid);
         }
+    }
+
+    #[test]
+    fn a_list_of_ids_selects_codecs() {
+        let ids = |list: &str| -> Result<Vec<&str>, String> {
+            Ok(select(list)?.iter().map(|codec| codec.info().id).collect())
+        };
+        let every: Vec<&str> = all().iter().map(|codec| codec.info().id).collect();
+        for id in &every {
+            assert_eq!(ids(id).unwrap(), [*id]);
+        }
+        if !every.is_empty() {
+            assert_eq!(ids("all").unwrap(), every);
+            // The order and repetition of the ids do not matter.
+            let mut backwards = every.clone();
+            backwards.reverse();
+            backwards.push(every[0]);
+            assert_eq!(ids(&backwards.join(" , ")).unwrap(), every);
+            assert!(ids(&format!("{},mpeg7", every[0])).is_err());
+        }
+        assert!(ids("").is_err());
+        assert!(ids(" ,").is_err());
     }
 
     #[test]

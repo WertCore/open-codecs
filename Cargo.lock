@@ -191,6 +191,17 @@ name = "oc-prores"
 version = "0.1.0"
 
 [[package]]
+name = "oc-setup"
+version = "0.1.0"
+dependencies = [
+ "oc-codecs",
+ "oc-dshow",
+ "oc-media",
+ "oc-mft",
+ "windows",
+]
+
+[[package]]
 name = "oc-threads"
 version = "0.1.0"
 

@@ -1,15 +1,17 @@
-//! Per-user and machine-wide filter registration.
+//! DirectShow decoder filters for every codec of `oc-codecs`, with per-user
+//! and machine-wide registration.
 
 pub mod alloc;
 pub mod filter;
 pub mod media;
 
 use std::ffi::c_void;
+use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use windows::core::{implement, Error, GUID, HRESULT, Interface, IUnknown, PCWSTR, Result};
 use windows::Win32::Foundation::{
-    BOOL, CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, E_FAIL, E_NOINTERFACE, E_POINTER,
+    BOOL, CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, E_FAIL, E_INVALIDARG, E_NOINTERFACE, E_POINTER,
     HMODULE, S_FALSE, S_OK,
 };
 use windows::Win32::Media::DirectShow::{
@@ -36,6 +38,7 @@ use oc_media::Codec;
 use crate::media::subtype_of;
 
 const MERIT_NORMAL: u32 = 0x0060_0000;
+const MERIT_UNLIKELY: u32 = 0x0040_0000;
 const USER_CLASSES: &str = "Software\\Classes\\";
 
 static OBJECTS: AtomicUsize = AtomicUsize::new(0);
@@ -166,7 +169,11 @@ pub extern "system" fn DllCanUnloadNow() -> HRESULT {
 
 #[no_mangle]
 pub extern "system" fn DllRegisterServer() -> HRESULT {
-    match std::panic::catch_unwind(|| unsafe { register() }) {
+    register_dll(oc_codecs::all())
+}
+
+fn register_dll(codecs: &[&'static dyn Codec]) -> HRESULT {
+    match std::panic::catch_unwind(AssertUnwindSafe(|| unsafe { register(codecs) })) {
         Ok(Ok(())) => S_OK,
         Ok(Err(error)) => {
             log_line(&format!("register failed: {error:?}"));
@@ -182,6 +189,35 @@ pub extern "system" fn DllUnregisterServer() -> HRESULT {
         Ok(Ok(())) => S_OK,
         _ => E_FAIL,
     }
+}
+
+/// `regsvr32 /n /i:hevc,av1` registers these codecs and no others: ones that
+/// were registered before and are not in the list are removed. Without a list,
+/// or with `all`, every codec is registered. `/u` removes all of them.
+///
+/// # Safety
+/// `command_line` must be null or point to a string that ends with a zero.
+#[no_mangle]
+pub unsafe extern "system" fn DllInstall(install: BOOL, command_line: PCWSTR) -> HRESULT {
+    if !install.as_bool() {
+        return DllUnregisterServer();
+    }
+    let list = if command_line.is_null() {
+        String::new()
+    } else {
+        String::from_utf16_lossy(command_line.as_wide())
+    };
+    let list = if list.trim().is_empty() { "all" } else { list.as_str() };
+    let codecs = match oc_codecs::select(list) {
+        Ok(codecs) => codecs,
+        Err(error) => {
+            log_line(&format!("install: {error}"));
+            return E_INVALIDARG;
+        }
+    };
+    // Those that were not registered cannot be removed, which is no failure.
+    let _ = DllUnregisterServer();
+    register_dll(&codecs)
 }
 
 fn to_wide(text: &str) -> Vec<u16> {
@@ -258,14 +294,14 @@ unsafe fn write_value(root: HKEY, key: &str, name: &str, text: &str) -> Result<(
     Ok(())
 }
 
-unsafe fn register() -> Result<()> {
+unsafe fn register(codecs: &[&'static dyn Codec]) -> Result<()> {
     let path = module_path();
     if path.is_empty() {
         return Err(Error::from(E_FAIL));
     }
     log_line(&format!("register {path}"));
     let mut failure = None;
-    for codec in oc_codecs::all() {
+    for codec in codecs {
         if let Err(error) = register_codec(*codec, &path) {
             log_line(&format!("register {} failed: {error:?}", codec.info().id));
             failure = Some(error);
@@ -290,6 +326,16 @@ unsafe fn register_codec(codec: &'static dyn Codec, path: &str) -> Result<()> {
         log_line(&format!("filter mapper registration failed for {}: {error:?}", info.id));
     }
     Ok(())
+}
+
+/// A decoder that is not complete must not come before one that is: those of
+/// Windows are just below normal.
+fn merit(codec: &dyn Codec) -> u32 {
+    if codec.info().preferred {
+        MERIT_NORMAL
+    } else {
+        MERIT_UNLIKELY
+    }
 }
 
 unsafe fn register_filter_mapper(codec: &'static dyn Codec, clsid: &GUID) -> Result<()> {
@@ -320,7 +366,7 @@ unsafe fn register_filter_mapper(codec: &'static dyn Codec, clsid: &GUID) -> Res
     ];
     let registration = REGFILTER2 {
         dwVersion: 2,
-        dwMerit: MERIT_NORMAL,
+        dwMerit: merit(codec),
         Anonymous: REGFILTER2_0 {
             Anonymous2: REGFILTER2_0_1 {
                 cPins2: pins.len() as u32,

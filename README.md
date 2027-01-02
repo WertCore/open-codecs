@@ -55,7 +55,7 @@ output proven against reference-oracle decoders.
 | Surround audio decode | **DTS and DTS-HD** (core, DTS-ES, 96/24 and High Resolution within 4 steps of 24 bits of the reference; Master Audio exact on all public streams, up to 192 kHz; DTS:X as its channel bed; Express rejected by name — see [docs/dts.md](docs/dts.md), also for the constants the standard does not print; faster than FFmpeg on an Apple M2) | `oc-dts` |
 | Still images | **HEIF/HEIC + AVIF**: `hvc1`, `av01`, `unci` (incl. `uncC` block packing and Brotli/zlib/deflate generic compression), `grid`, `iden`, auxiliary alpha, ICC colour management, `mini` (incl. HDR/gain-map), `msf1` image sequences | `oc-heif` |
 | Audio decode | **AAC-LC** (ADTS/MPEG-4, bit-exact to f32 rounding) · **MPEG audio** (MPEG-1/2/2.5 Layer III bit-exact; Layer II bit-exact to f32 rounding; Layer I matches mp1float to f32 rounding; joint stereo decodes for both layers) · **Apple Lossless / ALAC** (16/20/24/32-bit, 1–8 channels, bit-exact to the original PCM and to CoreAudio; faster than CoreAudio and FFmpeg on an Apple M2) · **Vorbis I** (Ogg and Matroska `A_VORBIS`, correlation 1.0 to f32 rounding vs FFmpeg on 1–8 channels; floor 0 LSP rejected by name) · **WAVE** reader/writer, PCM from CAF | `oc-aac`, `oc-mp3`, `oc-alac`, `oc-vorbis`, `oc-wav` |
-| Platform | Shared bitstream code, shared frame threading, shared media types, MP4 (also fragmented) + Matroska/WebM + AVI + MPEG-TS + CAF containers, codec registry (Media Foundation / DirectShow on Windows) | `oc-bitstream`, `oc-threads`, `oc-media`, `oc-mp4`, `oc-mkv`, `oc-avi`, `oc-ts`, `oc-caf`, `oc-inflate`, `oc-codecs`, `oc-mft`, `oc-dshow` |
+| Platform | Shared bitstream code, shared frame threading, shared media types, MP4 (also fragmented) + Matroska/WebM + AVI + MPEG-TS + CAF containers, codec registry (Media Foundation / DirectShow on Windows) | `oc-bitstream`, `oc-threads`, `oc-media`, `oc-mp4`, `oc-mkv`, `oc-avi`, `oc-ts`, `oc-caf`, `oc-inflate`, `oc-codecs`, `oc-mft`, `oc-dshow`, `oc-setup` |
 
 Full status matrix, corpus description and per-codec notes:
 [docs/details.md](docs/details.md#status).
@@ -78,6 +78,11 @@ cargo build --release
 # HEVC still encoder (Annex B, or .mp4 by output suffix)
 ./target/release/ochevcenc frame.yuv out.265 --qp 32
 ```
+
+To play files with the codecs in Windows Media Player, Media Player and other
+Windows apps, build the installer with
+`cargo run --release -p oc-setup --bin ocpackage`; see
+[Installing the codecs on Windows](docs/details.md#installing-the-codecs-on-windows).
 
 Testing needs the reference tools and generated clips described in
 [Testing](docs/details.md#testing) — populate `.tools/` first, then

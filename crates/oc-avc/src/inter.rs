@@ -116,7 +116,8 @@ pub fn luma_scalar(
 }
 
 /// Scalar 4:2:0 chroma interpolation (8-266): `src[base]` is sample A
-/// of the top-left output; (w+1)x(h+1) samples must be readable.
+/// of the top-left output. A column more than `w` must be readable if `fx` is
+/// not 0, and a row more than `h` if `fy` is not.
 #[allow(clippy::too_many_arguments)]
 pub fn chroma_scalar(
     src: &[u8],
@@ -130,13 +131,16 @@ pub fn chroma_scalar(
     ostride: usize,
 ) {
     let (wa, wb, wc, wd) = ((8 - fx) * (8 - fy), fx * (8 - fy), (8 - fx) * fy, fx * fy);
+    // The samples to the right and below may not be there if they have no
+    // weight.
+    let (right, below) = ((fx != 0) as usize, if fy != 0 { stride } else { 0 });
     for yy in 0..h {
         for xx in 0..w {
             let k = base + yy * stride + xx;
             let v = (wa * src[k] as i32
-                + wb * src[k + 1] as i32
-                + wc * src[k + stride] as i32
-                + wd * src[k + stride + 1] as i32
+                + wb * src[k + right] as i32
+                + wc * src[k + below] as i32
+                + wd * src[k + below + right] as i32
                 + 32)
                 >> 6;
             out[yy * ostride + xx] = v as u8;
